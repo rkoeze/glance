@@ -1,76 +1,127 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
-import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
-import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
+import { PNG } from "pngjs";
 import { Value } from "typebox/value";
-import glance, { readImage } from "../extensions/pi-glance/index.ts";
-
-// Alternating black and white columns, 2×2 and 4000×4.
-const small = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAADklEQVR4nGP4z8DwnwEABv8B/wcrjvYAAAAASUVORK5CYII=", "base64");
-const wide = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAD6AAAAAECAAAAAC/0Z/PAAAAMklEQVR4nO3XMQ0AAAzDsPIn3cHoDssE8iYNAAAAsDYPAAAAAAw6AAAAvDAPAAAAAJoDh34ikhZsfxcAAAAASUVORK5CYII=", "base64");
+import glance, { readImage, resolveRequest } from "../extensions/pi-glance/index.ts";
+import { type Region } from "../extensions/pi-glance/bindings.ts";
 
 async function workspace(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-glance-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
+  const resize: { maxBytes?: number; maxWidth?: number; maxHeight?: number; jpegQuality?: number } = {};
+  const model = { provider: "openai", input: ["image"], inputLimits: { images: { resize } } };
+  const ctx = { cwd, model } as ExtensionToolContext;
   return {
-    file: join(cwd, "image.jpg"),
-    read: (path: string, intent: "overview" | "fine_detail", signal?: AbortSignal) =>
-      readImage.execute("call", { path, intent }, signal, undefined, { cwd } as ExtensionToolContext),
+    file: join(cwd, "image.jpg"), resize, ctx,
+    read: (path: string, region?: Region, signal?: AbortSignal) =>
+      readImage.execute("call", { path, region }, signal, undefined, ctx),
   };
 }
 
-test("registers only read_image and requires an explicit, supported intent", () => {
+test("only path and an optional integer region are exposed", () => {
   const tools: unknown[] = [];
   glance({ registerTool: tool => { tools.push(tool); } } as ExtensionAPI);
   assert.deepEqual(tools, [readImage]);
   assert.equal(readImage.name, "read_image");
   const valid = (args: unknown) => Value.Check(readImage.parameters, args);
-  assert.ok(valid({ path: "photo.jpg", intent: "overview" }));
-  assert.ok(valid({ path: "photo.jpg", intent: "fine_detail" }));
-  assert.ok(!valid({ path: "photo.jpg" }));
-  assert.ok(!valid({ path: "photo.jpg", intent: "auto" }));
-  assert.ok(!valid({ intent: "overview" }));
+  const path = "photo.jpg";
+  const region = { x: 0, y: 1, width: 1, height: 1 };
+  assert.ok(valid({ path }));
+  assert.ok(valid({ path, region }));
+  for (const invalid of [{}, { path: "" }, { path, intent: "overview" }, { path, jpegQuality: 80 },
+    { path, region: { ...region, width: 0 } }, { path, region: { ...region, y: -1 } },
+    { path, region: { ...region, x: 0.5 } }]) assert.ok(!valid(invalid));
 });
 
-test("detects content, preserves small images and re-reads a changed file", async t => {
-  const { file, read } = await workspace(t);
+test("detects content and resolves the current model and file again on every call", async t => {
+  const { file, read, resize, ctx } = await workspace(t);
+  const small = await readFile("test/fixtures/exif-1.png");
   await writeFile(file, small);
-  const first = await read("@image.jpg", "overview");
-  assert.deepEqual(first.content, [{ type: "image", data: small.toString("base64"), mimeType: "image/png" }]);
-  await writeFile(file, wide);
-  const next = await read(file, "overview");
-  assert.deepEqual(next.details, {
-    intent: "overview", convertedFrom: undefined,
-    resized: { from: { width: 4000, height: 4 }, to: { width: 2000, height: 2 } },
-  });
+  assert.equal(resolveRequest(ctx.model).limits.maxBytes, 3_538_944);
+  resize.maxBytes = small.toString("base64").length + 3;
+  const request = resolveRequest(ctx.model);
+  assert.equal(request.limits.maxWidth, 2000);
+  assert.equal(request.limits.maxBytes, 3 * Math.ceil(small.length / 3));
+  assert.equal(request.jpegQuality, undefined);
+  const first = await read("@image.jpg");
+  assert.deepEqual(first.content[0], { type: "image", data: small.toString("base64"), mimeType: "image/png" });
+  assert.ok("operation" in first.details);
+  assert.equal(first.details.operation, "passthrough");
+  resize.maxBytes = 7;
+  const impossible = await read(file);
+  assert.equal(impossible.isError, true);
+  assert.ok("code" in impossible.details);
+  assert.equal(impossible.details.code, "Constraints");
+  assert.deepEqual(impossible.content.map((b: { type: string }) => b.type), ["text"]);
+  delete resize.maxBytes;
+  resize.maxWidth = 3;
+  resize.jpegQuality = 74;
+  assert.equal(resolveRequest(ctx.model).jpegQuality, 74);
+  await writeFile(file, await readFile("test/fixtures/grid.webp"));
+  const result = await read(file);
+  assert.ok("width" in result.details);
+  assert.equal(result.details.width, 3);
+  assert.equal(result.details.height, 2);
+  assert.equal(result.details.format, "png");
 });
 
-test("each intent uses the specified Durable processor at the default limits", async t => {
+test("Pi default image handling preserves the overview and zoom byte-for-byte", async t => {
+  const { read, resize } = await workspace(t);
+  const file = resolve("test/fixtures/screen.png");
+  resize.maxWidth = 1280;
+  resize.maxHeight = 720;
+  const agent = import.meta.resolve("@earendil-works/pi-coding-agent");
+  const { normalizeToolResultImages } = await import(new URL("utils/tool-result-images.js", agent).href);
+  const readPng = async (region?: Region) => {
+    const result = await read(file, region);
+    const [image, note] = result.content;
+    assert.equal(image.type, "image");
+    assert.equal(note.type, "text");
+    assert.ok("width" in result.details);
+    assert.match(note.text, /Original 3840 × 2160.*Crop coordinates use original pixels/);
+    const bytes = Buffer.from(image.data, "base64");
+    const processed = await normalizeToolResultImages(result.content, { resizeOptions: resize });
+    assert.strictEqual(processed, result.content);
+    assert.equal(processed[0].type, "image");
+    assert.equal(processed[0].data, image.data);
+    assert.equal(processed[0].mimeType, "image/png");
+    return { bytes, note: note.text, info: result.details };
+  };
+  const overview = await readPng();
+  assert.match(overview.note, /Returned 1280 × 720/);
+  const { width, height } = PNG.sync.read(overview.bytes);
+  const xScale = overview.info.sourceWidth / width;
+  const yScale = overview.info.sourceHeight / height;
+  const region = { x: 400 * xScale, y: 100 * yScale, width: 240 * xScale, height: 160 * yScale };
+  assert.deepEqual(region, { x: 1200, y: 300, width: 720, height: 480 });
+  const crop = await readPng(region);
+  assert.match(crop.note, /Crop \(1200, 300\), 720 × 480. Returned 720 × 480/);
+  assert.deepEqual(crop.info.sourceRect, region);
+  const original = PNG.sync.read(await readFile(file));
+  const expected = new PNG({ width: 720, height: 480 });
+  PNG.bitblt(original, expected, 1200, 300, 720, 480, 0, 0);
+  assert.deepEqual(PNG.sync.read(crop.bytes).data, expected.data);
+});
+
+test("failures return text only, with original upright bounds for a bad region", async t => {
   const { file, read } = await workspace(t);
-  await writeFile(file, wide);
-  const images = [];
-  for (const [intent, create] of [["overview", createNodePiImages], ["fine_detail", createNodePhotonImages]] as const) {
-    const expected = await (await create()).prepare(wide, "image/png", DEFAULT_IMAGE_LIMITS);
-    assert.ok(expected?.resized);
-    const result = await read("image.jpg", intent);
-    assert.deepEqual(result.details, { intent, resized: expected.resized, convertedFrom: expected.convertedFrom });
-    assert.deepEqual(result.content, [{ type: "image", data: expected.data, mimeType: expected.mimeType }]);
-    images.push(expected.data);
+  for (const data of [null, "not an image", (await readFile("test/fixtures/exif-1.png")).subarray(0, 33)]) {
+    if (data) await writeFile(file, data);
+    const result = await read(file);
+    assert.equal(result.isError, true);
+    assert.equal(result.content.length, 1);
+    assert.equal(result.content[0].type, "text");
   }
-  assert.notEqual(images[0], images[1]);
-});
-
-test("missing, non-image, corrupt and cancelled reads fail rather than returning text or raw bytes", async t => {
-  const { file, read } = await workspace(t);
-  await assert.rejects(read(file, "overview"), /ENOENT/);
-  await writeFile(file, "not an image");
-  await assert.rejects(read(file, "overview"), /Unsupported image/);
-  await writeFile(file, small.subarray(0, 33));
-  await assert.rejects(read(file, "fine_detail"), /Could not decode/);
-  await assert.rejects(read(file, "overview", AbortSignal.abort()), { name: "AbortError" });
+  await writeFile(file, await readFile("test/fixtures/exif-6.png"));
+  for (const x of [3, -1, 0.5]) {
+    const failure = await read(file, { x, y: 0, width: 1, height: 1 });
+    assert.equal(failure.isError, true);
+    assert.equal(failure.content[0].type, "text");
+    assert.match(failure.content[0].text, /3 × 5/);
+  }
+  await assert.rejects(read(file, undefined, AbortSignal.abort()), { name: "AbortError" });
 });

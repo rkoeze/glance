@@ -1,0 +1,247 @@
+use crate::{
+    Decoded, Error, Format, Metadata, Plan, PreparedImage, Request, Result, inspect,
+    render::Renderer,
+};
+use std::io::{self, Cursor, Write};
+use zune_jpeg::{ScanlineReadStatus, ScanlineStatus};
+
+pub(crate) fn prepare(
+    meta: &Metadata,
+    bytes: &[u8],
+    plan: Plan,
+    request: &Request,
+) -> Result<PreparedImage<'static>> {
+    let mut render = Renderer::new(meta, plan);
+    rows(meta, bytes, |row| render.push(row))?;
+    encode(meta, render.finish(), plan, request)
+}
+
+pub(crate) fn decode(meta: &Metadata, bytes: &[u8]) -> Result<Decoded> {
+    meta.check_decode_budget(true)?;
+    #[cfg(feature = "metrics")]
+    crate::metrics::source_raster();
+    let mut pixels = Vec::with_capacity(meta.stride() * meta.stored_height as usize);
+    rows(meta, bytes, |row| pixels.extend_from_slice(row))?;
+    #[cfg(feature = "metrics")]
+    crate::metrics::copied(pixels.len());
+    Ok(Decoded {
+        pixels,
+        metadata: meta.clone(),
+    })
+}
+
+/// The scanline and retained-pixel paths share the same decoder and sample layout.
+fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()> {
+    #[cfg(feature = "metrics")]
+    crate::metrics::decode();
+    let stride = meta.stride();
+    let size = (meta.stored_width, meta.stored_height);
+    let frame_len = stride * size.1 as usize;
+    match meta.format {
+        Format::Png => {
+            let mut reader = inspect::png_reader(bytes)?;
+            if reader.info().size() != size
+                || reader.output_line_size(size.0) != Some(stride)
+                || reader.info().animation_control.is_some()
+            {
+                return Err(Error::Corrupt);
+            }
+            if reader.info().interlaced {
+                #[cfg(feature = "metrics")]
+                crate::metrics::source_raster();
+                let mut frame = vec![0; frame_len];
+                reader.next_frame(&mut frame).map_err(|_| Error::Corrupt)?;
+                for row in frame.chunks_exact(stride) {
+                    push(row);
+                }
+            } else {
+                for _ in 0..size.1 {
+                    let row = reader
+                        .next_row()
+                        .map_err(|_| Error::Corrupt)?
+                        .ok_or(Error::Corrupt)?;
+                    push(row.data());
+                }
+            }
+            reader.finish().map_err(|_| Error::Corrupt)?;
+        }
+        Format::Jpeg => {
+            let (mut reader, _, scanline) = inspect::jpeg_reader(bytes)?;
+            if scanline != meta.scanline
+                || reader.dimensions() != Some((size.0 as usize, size.1 as usize))
+            {
+                return Err(Error::Corrupt);
+            }
+            let mut session = reader.scanline_output();
+            if session.start().map_err(|_| Error::Corrupt)? != ScanlineStatus::Ready
+                || session.output_row_bytes() != Some(stride)
+            {
+                return Err(Error::Corrupt);
+            }
+            let mut row = vec![0; stride];
+            for _ in 0..size.1 {
+                if !matches!(
+                    session.read_scanlines(&mut row, stride),
+                    Ok(ScanlineReadStatus::RowsProcessed { rows: 1 })
+                ) {
+                    return Err(Error::Corrupt);
+                }
+                push(&row);
+            }
+            if session.finish().map_err(|_| Error::Corrupt)? != ScanlineStatus::Complete {
+                return Err(Error::Corrupt);
+            }
+        }
+        Format::Webp => {
+            let mut reader =
+                image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|_| Error::Corrupt)?;
+            if reader.is_animated()
+                || reader.dimensions() != size
+                || reader.output_buffer_size() != Some(frame_len)
+            {
+                return Err(Error::Corrupt);
+            }
+            #[cfg(feature = "metrics")]
+            crate::metrics::source_raster();
+            let mut frame = vec![0; frame_len];
+            reader.read_image(&mut frame).map_err(|_| Error::Corrupt)?;
+            for row in frame.chunks_exact(stride) {
+                push(row);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Stop the encoder at the cap. No partial buffer leaves this module.
+struct Output {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit - self.bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        #[cfg(feature = "metrics")]
+        crate::metrics::copied(buf.len());
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn png(
+    out: &mut Output,
+    meta: &Metadata,
+    plan: Plan,
+    pixels: &[u8],
+    compression: png::Compression,
+) -> std::result::Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(out, plan.width, plan.height);
+    encoder.set_color(match meta.channels() {
+        1 => png::ColorType::Grayscale,
+        2 => png::ColorType::GrayscaleAlpha,
+        3 => png::ColorType::Rgb,
+        _ => png::ColorType::Rgba,
+    });
+    if meta.sample_size() == 2 {
+        encoder.set_depth(png::BitDepth::Sixteen);
+    }
+    encoder.set_compression(compression);
+    let mut writer = encoder.write_header()?;
+    let mut stream = writer.stream_writer()?;
+    stream.write_all(pixels)?;
+    stream.finish()?;
+    writer.finish()
+}
+
+// JPEG has no alpha channel. Never silently flatten transparency.
+fn jpeg_samples(meta: &Metadata, pixels: &mut Vec<u8>) -> Result<jpeg_encoder::ColorType> {
+    let channels = meta.channels();
+    let sample = meta.sample_size();
+    let colors = if channels <= 2 { 1 } else { 3 };
+    if channels != colors || sample == 2 {
+        let mut dest = 0;
+        for i in (0..pixels.len()).step_by(channels * sample) {
+            if channels != colors
+                && pixels[i + colors * sample..i + channels * sample]
+                    .iter()
+                    .any(|&a| a != 255)
+            {
+                return Err(Error::Constraints("JPEG cannot preserve transparency"));
+            }
+            for c in 0..colors {
+                pixels[dest] = pixels[i + c * sample];
+                dest += 1;
+            }
+        }
+        pixels.truncate(dest);
+    }
+    Ok(if colors == 1 {
+        jpeg_encoder::ColorType::Luma
+    } else {
+        jpeg_encoder::ColorType::Rgb
+    })
+}
+
+pub(crate) fn encode(
+    meta: &Metadata,
+    mut pixels: Vec<u8>,
+    plan: Plan,
+    request: &Request,
+) -> Result<PreparedImage<'static>> {
+    let limits = &request.limits;
+    let mut out = Output {
+        bytes: Vec::new(),
+        limit: limits.max_bytes.min(crate::MAX_FILE_BYTES),
+    };
+    let verify = |bytes: Vec<u8>, format, quality| {
+        let actual = inspect::complete(&bytes)?;
+        if actual.format != format
+            || actual.orientation != 1
+            || (actual.width, actual.height) != (plan.width, plan.height)
+            || actual.width > limits.max_width
+            || actual.height > limits.max_height
+            || !limits.allowed_formats.contains(&format)
+            || bytes.len() > limits.max_bytes
+        {
+            return Err(Error::Constraints("encoder produced a noncompliant image"));
+        }
+        Ok(PreparedImage {
+            view: meta.view(plan, format, bytes.len(), quality),
+            bytes: bytes.into(),
+        })
+    };
+    if limits.allowed_formats.contains(&Format::Png) {
+        for compression in [png::Compression::Fast, png::Compression::Balanced] {
+            out.bytes.clear();
+            #[cfg(feature = "metrics")]
+            crate::metrics::encode();
+            if png(&mut out, meta, plan, &pixels, compression).is_ok() {
+                return verify(out.bytes, Format::Png, None);
+            }
+        }
+    }
+    if let Some(quality) = request.jpeg_quality
+        && limits.allowed_formats.contains(&Format::Jpeg)
+        && let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height))
+    {
+        let color = jpeg_samples(meta, &mut pixels)?;
+        out.bytes.clear();
+        #[cfg(feature = "metrics")]
+        crate::metrics::encode();
+        if jpeg_encoder::Encoder::new(&mut out, quality)
+            .encode(&pixels, w, h, color)
+            .is_ok()
+        {
+            return verify(out.bytes, Format::Jpeg, Some(quality));
+        }
+    }
+    Err(Error::Constraints(
+        "no permitted encoding fits the byte budget",
+    ))
+}

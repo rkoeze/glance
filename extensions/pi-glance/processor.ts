@@ -1,12 +1,55 @@
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
-import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
-import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
+import { Worker } from "node:worker_threads";
+import type { Request, View } from "./bindings.ts";
 
-// Durable starts each worker on first use and releases it when idle.
-const overview = createNodePiImages();
-const fineDetail = createNodePhotonImages();
+type Result = { bytes: Uint8Array; view: View };
+type Failure = { error: { code: string; message: string } };
 
-export async function prepareImage(bytes: Uint8Array, mimeType: string, intent: "overview" | "fine_detail") {
-  const processor = await (intent === "overview" ? overview : fineDetail);
-  return processor.prepare(bytes, mimeType, DEFAULT_IMAGE_LIMITS);
+let worker: Worker | undefined;
+let idle: NodeJS.Timeout | undefined;
+let queue = Promise.resolve();
+
+// One job at a time bounds peak memory. Reuse the Wasm instance, not its images.
+function run(path: string, request: Request, signal?: AbortSignal): Promise<Result> {
+  signal?.throwIfAborted();
+  clearTimeout(idle);
+  const current = worker ??= new Worker(new URL("./worker.ts", import.meta.url), { execArgv: [] });
+  current.ref();
+  return new Promise((resolve, reject) => {
+    function stop() {
+      worker = undefined;
+      void current.terminate();
+    }
+    function cleanup() {
+      current.off("message", done);
+      current.off("error", failed);
+      current.off("exit", exited);
+      signal?.removeEventListener("abort", aborted);
+    }
+    function done(result: Result | Failure) {
+      cleanup();
+      current.unref();
+      idle = setTimeout(stop, 30_000).unref();
+      if ("error" in result) {
+        reject(Object.assign(new Error(result.error.message), { name: result.error.code }));
+      } else resolve(result);
+    }
+    function failed(error: unknown) {
+      cleanup();
+      stop();
+      reject(error);
+    }
+    function exited(code: number) { failed(new Error(`Image worker exited (${code})`)); }
+    function aborted() { failed(signal?.reason); }
+    current.once("message", done);
+    current.once("error", failed);
+    current.once("exit", exited);
+    signal?.addEventListener("abort", aborted, { once: true });
+    current.postMessage({ path, request });
+  });
+}
+
+export function prepareImage(path: string, request: Request, signal?: AbortSignal) {
+  const result = queue.then(() => run(path, request, signal));
+  queue = result.then(() => {}, () => {});
+  return result;
 }

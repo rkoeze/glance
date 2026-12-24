@@ -1,0 +1,214 @@
+use crate::{Format, Metadata, Plan, Rect};
+
+// Stored -> upright pixel coordinates (EXIF 6 and 8 are each other's inverse).
+fn orient(o: u8, w: u32, h: u32, x: u32, y: u32) -> (u32, u32) {
+    match o {
+        2 => (w - 1 - x, y),
+        3 => (w - 1 - x, h - 1 - y),
+        4 => (x, h - 1 - y),
+        5 => (y, x),
+        6 => (h - 1 - y, x),
+        7 => (h - 1 - y, w - 1 - x),
+        8 => (y, w - 1 - x),
+        _ => (x, y),
+    }
+}
+
+impl Metadata {
+    pub(crate) fn channels(&self) -> usize {
+        let gray = self.format == Format::Png && self.color == Some("gray");
+        (if gray { 1 } else { 3 }) + usize::from(self.alpha == Some(true))
+    }
+
+    pub(crate) fn sample_size(&self) -> usize {
+        if self.bit_depth == Some(16) { 2 } else { 1 }
+    }
+
+    pub(crate) fn stride(&self) -> usize {
+        self.stored_width as usize * self.channels() * self.sample_size()
+    }
+
+    fn stored_rect(&self, r: Rect) -> Rect {
+        let inverse = match self.orientation {
+            6 => 8,
+            8 => 6,
+            o => o,
+        };
+        let (x, y) = orient(inverse, self.width, self.height, r.x, r.y);
+        let (end_x, end_y) = orient(
+            inverse,
+            self.width,
+            self.height,
+            r.x + r.width - 1,
+            r.y + r.height - 1,
+        );
+        Rect {
+            x: x.min(end_x),
+            y: y.min(end_y),
+            width: x.abs_diff(end_x) + 1,
+            height: y.abs_diff(end_y) + 1,
+        }
+    }
+}
+
+/// Crop and average in stored row order, orient only when writing the output.
+/// Even a transposed image needs only one scanline of accumulators.
+pub(crate) struct Renderer {
+    rect: Rect,
+    width: u32,
+    height: u32,
+    orientation: u8,
+    channels: usize,
+    sample_size: usize,
+    row: u32,
+    sums: Vec<[u64; 4]>,
+    pixels: Vec<u8>,
+}
+
+impl Renderer {
+    pub(crate) fn new(meta: &Metadata, plan: Plan) -> Self {
+        let rect = meta.stored_rect(plan.source_rect);
+        let (width, height) = if meta.orientation >= 5 {
+            (plan.height, plan.width)
+        } else {
+            (plan.width, plan.height)
+        };
+        let channels = meta.channels();
+        let sample_size = meta.sample_size();
+        let scaled = (width, height) != (rect.width, rect.height);
+        #[cfg(feature = "metrics")]
+        if (width, height) == (meta.stored_width, meta.stored_height) {
+            crate::metrics::source_raster();
+        }
+        Self {
+            rect,
+            width,
+            height,
+            orientation: meta.orientation,
+            channels,
+            sample_size,
+            row: 0,
+            sums: if scaled {
+                vec![[0; 4]; width as usize]
+            } else {
+                Vec::new()
+            },
+            pixels: vec![0; width as usize * height as usize * channels * sample_size],
+        }
+    }
+
+    fn offset(&self, x: u32, y: u32) -> usize {
+        let (x, y) = orient(self.orientation, self.width, self.height, x, y);
+        let stride = if self.orientation >= 5 {
+            self.height
+        } else {
+            self.width
+        };
+        (y * stride + x) as usize * self.channels * self.sample_size
+    }
+
+    pub(crate) fn push(&mut self, row: &[u8]) {
+        let r = self.rect;
+        let y = self.row;
+        self.row += 1;
+        if y < r.y || y >= r.y + r.height {
+            return;
+        }
+        let y = y - r.y;
+        let bpp = self.channels * self.sample_size;
+        let row = &row[r.x as usize * bpp..(r.x + r.width) as usize * bpp];
+        if self.sums.is_empty() {
+            if matches!(self.orientation, 1 | 4) {
+                let i = self.offset(0, y);
+                self.pixels[i..i + row.len()].copy_from_slice(row);
+            } else {
+                for (x, pixel) in row.chunks_exact(bpp).enumerate() {
+                    let i = self.offset(x as u32, y);
+                    self.pixels[i..i + bpp].copy_from_slice(pixel);
+                }
+            }
+            #[cfg(feature = "metrics")]
+            crate::metrics::copied(row.len());
+            return;
+        }
+
+        // Integer overlap weights: each input pixel covers width × height units,
+        // each output pixel covers r.width × r.height. Never round between axes.
+        let mut top = y as u64 * self.height as u64;
+        let bottom = top + self.height as u64;
+        while top < bottom {
+            let dy = top / r.height as u64;
+            let boundary = (dy + 1) * r.height as u64;
+            let end = boundary.min(bottom);
+            self.accumulate(row, end - top);
+            if end == boundary {
+                self.flush(dy as u32);
+            }
+            top = end;
+        }
+    }
+
+    fn accumulate(&mut self, row: &[u8], weight_y: u64) {
+        let mut x = 0;
+        let mut remaining = self.rect.width;
+        let channels = self.channels;
+        let alpha = channels.is_multiple_of(2);
+        let mut samples = [0u64; 4];
+        for pixel in row.chunks_exact(channels * self.sample_size) {
+            for (v, bytes) in samples.iter_mut().zip(pixel.chunks_exact(self.sample_size)) {
+                *v = if self.sample_size == 1 {
+                    bytes[0] as u64
+                } else {
+                    u16::from_be_bytes([bytes[0], bytes[1]]) as u64
+                };
+            }
+            // Premultiply before averaging so transparent colors cannot bleed.
+            if alpha {
+                let a = samples[channels - 1];
+                for v in &mut samples[..channels - 1] {
+                    *v *= a;
+                }
+            }
+            let mut left = self.width;
+            while left > 0 {
+                let overlap = remaining.min(left);
+                let area = overlap as u64 * weight_y;
+                for (sum, sample) in self.sums[x].iter_mut().zip(samples) {
+                    *sum += sample * area;
+                }
+                left -= overlap;
+                remaining -= overlap;
+                if remaining == 0 {
+                    remaining = self.rect.width;
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self, y: u32) {
+        let area = self.rect.width as u64 * self.rect.height as u64;
+        for x in 0..self.width {
+            let i = self.offset(x, y);
+            let sum = std::mem::take(&mut self.sums[x as usize]);
+            for c in 0..self.channels {
+                let divisor = if self.channels.is_multiple_of(2) && c < self.channels - 1 {
+                    sum[self.channels - 1].max(1)
+                } else {
+                    area
+                };
+                let sample = (sum[c] + divisor / 2) / divisor;
+                if self.sample_size == 1 {
+                    self.pixels[i + c] = sample as u8;
+                } else {
+                    let j = i + c * 2;
+                    self.pixels[j..j + 2].copy_from_slice(&(sample as u16).to_be_bytes());
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.pixels
+    }
+}

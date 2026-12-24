@@ -1,0 +1,216 @@
+[
+  {
+    "file": "exif-1.png",
+    "orientation": 1,
+    "width": 5,
+    "height": 3,
+    "red": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ]
+  },
+  {
+    "file": "exif-2.png",
+    "orientation": 2,
+    "width": 5,
+    "height": 3,
+    "red": [
+      5,
+      4,
+      3,
+      2,
+      1,
+      10,
+      9,
+      8,
+      7,
+      6,
+      15,
+      14,
+      13,
+      12,
+      11
+    ]
+  },
+  {
+    "file": "exif-3.png",
+    "orientation": 3,
+    "width": 5,
+    "height": 3,
+    "red": [
+      15,
+      14,
+      13,
+      12,
+      11,
+      10,
+      9,
+      8,
+      7,
+      6,
+      5,
+      4,
+      3,
+      2,
+      1
+    ]
+  },
+  {
+    "file": "exif-4.png",
+    "orientation": 4,
+    "width": 5,
+    "height": 3,
+    "red": [
+      11,
+      12,
+      13,
+      14,
+      15,
+      6,
+      7,
+      8,
+      9,
+      10,
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
+  },
+  {
+    "file": "exif-5.png",
+    "orientation": 5,
+    "width": 3,
+    "height": 5,
+    "red": [
+      1,
+      6,
+      11,
+      2,
+      7,
+      12,
+      3,
+      8,
+      13,
+      4,
+      9,
+      14,
+      5,
+      10,
+      15
+    ]
+  },
+  {
+    "file": "exif-6.png",
+    "orientation": 6,
+    "width": 3,
+    "height": 5,
+    "red": [
+      11,
+      6,
+      1,
+      12,
+      7,
+      2,
+      13,
+      8,
+      3,
+      14,
+      9,
+      4,
+      15,
+      10,
+      5
+    ]
+  },
+  {
+    "file": "exif-7.png",
+    "orientation": 7,
+    "width": 3,
+    "height": 5,
+    "red": [
+      15,
+      10,
+      5,
+      14,
+      9,
+      4,
+      13,
+      8,
+      3,
+      12,
+      7,
+      2,
+      11,
+      6,
+      1
+    ]
+  },
+  {
+    "file": "exif-8.png",
+    "orientation": 8,
+    "width": 3,
+    "height": 5,
+    "red": [
+      5,
+      10,
+      15,
+      4,
+      9,
+      14,
+      3,
+      8,
+      13,
+      2,
+      7,
+      12,
+      1,
+      6,
+      11
+    ]
+  },
+  {
+    "file": "grid.webp",
+    "orientation": 1,
+    "width": 5,
+    "height": 3
+  },
+  {
+    "file": "oriented.webp",
+    "orientation": 8,
+    "width": 3,
+    "height": 5
+  },
+  {
+    "file": "baseline.jpg",
+    "orientation": 1,
+    "width": 5,
+    "height": 3
+  },
+  {
+    "file": "progressive.jpg",
+    "orientation": 8,
+    "width": 3,
+    "height": 5
+  },
+  {
+    "file": "gray.jpg",
+    "orientation": 1,
+    "width": 5,
+    "height": 3
+  }
+]
