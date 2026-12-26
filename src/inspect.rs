@@ -72,9 +72,7 @@ pub(crate) fn complete(bytes: &[u8]) -> Result<Metadata> {
 pub(crate) fn check_end(format: Format, bytes: &[u8]) -> Result<()> {
     match format {
         Format::Png if !bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => Err(Error::Corrupt),
-        Format::Jpeg if !bytes.windows(2).rev().take(4096).any(|b| b == b"\xff\xd9") => {
-            Err(Error::Corrupt)
-        }
+        Format::Jpeg if !bytes.ends_with(b"\xff\xd9") => Err(Error::Corrupt),
         _ => Ok(()),
     }
 }

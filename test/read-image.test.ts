@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { closeSync, constants, openSync } from "node:fs";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -122,6 +124,50 @@ test("Pi default image handling preserves the overview and zoom byte-for-byte", 
   const expected = new PNG({ width: 720, height: 480 });
   PNG.bitblt(original, expected, 1200, 300, 720, 480, 0, 0);
   assert.deepEqual(PNG.sync.read(crop.bytes).data, expected.data);
+});
+
+test("a FIFO without a writer cannot block the next image", { skip: process.platform === "win32" }, async t => {
+  const { file, read, ctx } = await workspace(t);
+  execFileSync("mkfifo", [file]);
+  const link = join(ctx.cwd, "link.png");
+  await symlink(resolve("test/fixtures/exif-1.png"), link);
+
+  // Release a blocking open if it regresses, so the test fails instead of hanging.
+  let neededWriter = false;
+  const watchdog = setTimeout(() => {
+    neededWriter = true;
+    closeSync(openSync(file, constants.O_RDWR | constants.O_NONBLOCK));
+  }, 3000);
+  t.after(() => clearTimeout(watchdog));
+  const [fifo, image] = await Promise.all([read(file), read(link)]);
+  assert.equal(neededWriter, false);
+  assert.equal(fifo.isError, true);
+  assert.equal(fifo.content[0].type, "text");
+  assert.match(fifo.content[0].text, /regular image file/);
+  assert.equal(image.content[0].type, "image");
+});
+
+test("cancelling a queued read settles before the active read without releasing its worker", async t => {
+  const { read, file } = await workspace(t);
+  const controller = new AbortController();
+  const order: string[] = [];
+  const first = read(resolve("test/fixtures/screen.png")).then(result => {
+    order.push("first");
+    return result;
+  });
+  const cancelled = read(file, undefined, controller.signal);
+  const last = read(resolve("test/fixtures/exif-1.png")).then(result => {
+    order.push("last");
+    return result;
+  });
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  assert.deepEqual(order, []);
+
+  const [a, b] = await Promise.all([first, last]);
+  assert.deepEqual(order, ["first", "last"]);
+  assert.ok("sourceWidth" in a.details && "sourceWidth" in b.details);
+  assert.deepEqual([a.details.sourceWidth, b.details.sourceWidth], [3840, 5]);
 });
 
 test("failures return text only, with original upright bounds for a bad region", async t => {

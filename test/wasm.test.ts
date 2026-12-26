@@ -38,6 +38,28 @@ test("bounded prefix, exact limits, no host copy, overages and impossible constr
   assert.ok(retained.bytesRead < retained.metadata.encodedLen);
 });
 
+test("JPEG passthrough requires FF D9 at the exact end of the file", () => {
+  const bytes = fixture("baseline.jpg");
+  const request = png();
+  request.limits.allowedFormats = ["jpeg"];
+  const source = fromBytes(bytes);
+  const image = source.prepare(request);
+  assert.equal(image.bytes, bytes);
+  image.free();
+  source.free();
+
+  for (const invalid of [
+    bytes.subarray(0, -2),
+    Buffer.concat([bytes, Buffer.of(0)]),
+    Buffer.concat([bytes, Buffer.from("trailing data")]),
+  ]) {
+    const bad = fromBytes(invalid);
+    assert.throws(() => bad.prepare(request), { name: "Corrupt" });
+    assert.throws(() => bad.decode(), { name: "Corrupt" });
+    bad.free();
+  }
+});
+
 test("the streaming JPEG limit does not lift the retained or buffered decode limits", () => {
   const baseline = fixture("baseline.jpg");
   const sof = baseline.indexOf(Buffer.from([0xff, 0xc0]));

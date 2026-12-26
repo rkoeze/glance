@@ -2,6 +2,8 @@
 
 Prepare a still PNG, JPEG or WebP for an image-capable model. The native Rust library and Pi's Node worker share the same Rust code. No model, API key, network or image cache is involved in processing a file.
 
+File paths must resolve to regular files. Symlinks to regular files are supported; named pipes and devices are not. JPEGs must end with the `FF D9` marker. Glance rejects trailing data, including zero padding.
+
 ## Build and test
 
 Use a current stable Rust toolchain and Node 22.19+:

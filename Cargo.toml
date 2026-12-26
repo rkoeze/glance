@@ -16,6 +16,9 @@ thiserror = "2"
 zune-jpeg = "0.5.17"
 stats_alloc = { version = "0.1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
 serde-wasm-bindgen = "0.6"

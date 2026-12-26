@@ -24,6 +24,27 @@ fn pixels(data: &[u8]) -> Vec<u8> {
     result
 }
 
+#[cfg(unix)]
+#[test]
+fn open_rejects_a_fifo_without_waiting_for_a_writer() {
+    use std::{process, sync::mpsc, time::Duration};
+
+    let path = std::env::temp_dir().join(format!("glance-{}.png", process::id()));
+    let status = process::Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(status.success());
+
+    // Bound the wait even if open() regresses to a blocking read.
+    let (tx, rx) = mpsc::channel();
+    let fifo = path.clone();
+    std::thread::spawn(move || tx.send(open(fifo)).unwrap());
+    let result = rx.recv_timeout(Duration::from_secs(3));
+    std::fs::remove_file(path).unwrap();
+    assert!(matches!(
+        result.unwrap(),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
+    ));
+}
+
 #[test]
 fn boundaries() {
     let bytes = include_bytes!("../test/fixtures/exif-1.png");
@@ -226,6 +247,19 @@ fn fractional_area_depth_transparency_and_lossy_policy() {
     );
     req.limits.max_width = 4;
     assert!(matches!(webp.prepare(&req), Err(Error::Constraints(_))));
+}
+
+#[test]
+fn jpeg_requires_a_terminal_end_marker() {
+    let mut jpeg = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
+    // An APP segment can contain FF D9, for example at the end of a thumbnail.
+    jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
+    from_bytes(&jpeg).unwrap();
+    let truncated = &jpeg[..jpeg.len() - 2];
+    assert!(matches!(from_bytes(truncated), Err(Error::Corrupt)));
+
+    jpeg.push(0);
+    assert!(matches!(from_bytes(&jpeg), Err(Error::Corrupt)));
 }
 
 #[test]

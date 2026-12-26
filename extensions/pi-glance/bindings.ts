@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { inspect, type Header, type Prepared } from "./pkg/glance.js";
 
 export type Region = { x: number; y: number; width: number; height: number };
@@ -64,9 +64,12 @@ function readUntil(fd: number, bytes: Buffer, offset: number) {
 // Metadata-only callers close it without reading the rest of the file.
 function withHeader<T>(path: string, use: (header: Header, fd: number, prefix: Buffer, size: number) => T,
                        inspectPrefix = inspect): T {
-  const fd = openSync(path, "r");
+  // A blocking open on a FIFO would never reach the descriptor check without a writer.
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
-    const { size } = fstatSync(fd);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw new Error("Expected a regular image file");
+    const { size } = stat;
     if (size > 0xffff_ffff) throw new RangeError("Image exceeds file size limit");
     let prefix = Buffer.allocUnsafeSlow(Math.min(4096, size));
     readUntil(fd, prefix, 0);

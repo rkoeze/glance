@@ -299,9 +299,23 @@ pub fn from_bytes(bytes: &[u8]) -> Result<Source<'_>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open(path: impl AsRef<std::path::Path>) -> Result<Source<'static>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    use std::io::{self, Read};
+
+    let mut options = std::fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reach the descriptor check even for a FIFO with no writer.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options.read(true).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "expected a regular image file").into(),
+        );
+    }
+    let len = metadata.len();
     if len > MAX_FILE_BYTES as u64 {
         return Err(Error::Resource("encoded file exceeds 128 MiB"));
     }

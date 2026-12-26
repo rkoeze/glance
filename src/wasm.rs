@@ -85,7 +85,7 @@ impl Header {
         }
         let tail = match meta.format {
             crate::Format::Png => 12,
-            crate::Format::Jpeg => 4097,
+            crate::Format::Jpeg => 2,
             crate::Format::Webp => 0,
         };
         let end = bytes.subarray(len.saturating_sub(tail), len).to_vec();

@@ -10,7 +10,6 @@ let queue = Promise.resolve();
 
 // One job at a time bounds peak memory. Reuse the Wasm instance, not its images.
 function run(path: string, request: Request, signal?: AbortSignal): Promise<Result> {
-  signal?.throwIfAborted();
   clearTimeout(idle);
   const current = worker ??= new Worker(new URL("./worker.ts", import.meta.url), { execArgv: [] });
   current.ref();
@@ -49,7 +48,14 @@ function run(path: string, request: Request, signal?: AbortSignal): Promise<Resu
 }
 
 export function prepareImage(path: string, request: Request, signal?: AbortSignal) {
-  const result = queue.then(() => run(path, request, signal));
-  queue = result.then(() => {}, () => {});
-  return result;
+  // Cancelling a waiter settles its caller, not the queue slot behind the active job.
+  return new Promise<Result>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const cancelQueued = () => reject(signal?.reason);
+    signal?.addEventListener("abort", cancelQueued, { once: true });
+    queue = queue.then(async () => {
+      signal?.removeEventListener("abort", cancelQueued);
+      if (!signal?.aborted) resolve(await run(path, request, signal));
+    }).catch(reject);
+  });
 }
