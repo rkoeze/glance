@@ -47,8 +47,14 @@ fn boundaries() {
     req.limits.max_height += 1;
     req.limits.max_bytes -= 1;
     assert_eq!(source.plan(&req).unwrap().operation, Operation::Reencode);
-    req.limits.max_bytes = 1;
-    assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+    // A full fast-PNG buffer must not prevent the smaller balanced encoding.
+    let smaller = source.prepare(&req).unwrap();
+    assert!(smaller.bytes.len() <= req.limits.max_bytes);
+    assert_eq!(pixels(&smaller.bytes), pixels(bytes));
+    for max_bytes in [1, 56] {
+        req.limits.max_bytes = max_bytes;
+        assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+    }
     for r in [
         Rect {
             x: u32::MAX,

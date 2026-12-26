@@ -27,7 +27,7 @@ Run `npm run build` after changing Rust. The generated package is not checked in
 
 Coordinates are integer pixels in the **upright original**, including the top and left edges and excluding the bottom and right edges. The tool returns the image and a geometry note; structured diagnostics are in `details`. Errors contain no image. Every call reopens the file, including crops.
 
-The extension resolves the active model's `inputLimits.images.resize` on each call. Default bounds are 2000 × 2000 and 4.5 MiB of padded Base64 (3,538,944 binary bytes). OpenAI accepts all three still formats; other providers get PNG/JPEG. New JPEG encoding is opt-in: set the model's `resize.jpegQuality` (1–100). Omitting it allows JPEG passthrough but never new lossy compression.
+The extension resolves the active model's `inputLimits.images.resize` on each call. By default, images must fit within 2000 × 2000 pixels and stay strictly below 4.5 MiB of padded Base64 (at most 3,538,941 binary bytes). Pi may re-encode images at the exact Base64 limit. OpenAI accepts all three still formats; other providers get PNG/JPEG. New JPEG encoding is opt-in: set the model's `resize.jpegQuality` (1–100). Omitting it allows JPEG passthrough but never new lossy compression.
 
 ## Native library
 
@@ -39,7 +39,7 @@ let metadata = source.metadata().clone();
 let request = Request {
     region: None,
     limits: Limits {
-        max_width: 1280, max_height: 720, max_bytes: 3_538_944,
+        max_width: 1280, max_height: 720, max_bytes: 3_538_941, // inclusive binary byte limit
         allowed_formats: vec![Format::Png],
     },
     jpeg_quality: None,

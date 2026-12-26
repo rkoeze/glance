@@ -7,13 +7,15 @@ import { prepareImage } from "./processor.ts";
 
 export function resolveRequest(model: ExtensionToolContext["model"], region?: Region): Request {
   if (model?.input && !model.input.includes("image")) throw new Error("Active model does not accept images");
-  const { maxWidth, maxHeight, maxBytes } = imageLimits(model);
+  const { maxWidth, maxHeight, maxBytes: base64Limit } = imageLimits(model);
+  // Pi re-encodes at equality. Each group of 4 Base64 characters holds up to 3 bytes.
+  const maxBytes = 3 * Math.max(0, Math.ceil(base64Limit / 4) - 1);
   // OpenAI accepts all three still formats. For unknown providers stick to PNG/JPEG.
   const formats: Format[] = !model || ["openai", "openai-codex", "azure-openai-responses"].includes(model.provider)
     ? ["png", "jpeg", "webp"] : ["png", "jpeg"];
   return {
     region,
-    limits: { maxWidth, maxHeight, maxBytes: 3 * Math.floor(maxBytes / 4), allowedFormats: formats },
+    limits: { maxWidth, maxHeight, maxBytes, allowedFormats: formats },
     // Only a quality explicitly configured by the harness permits a new lossy encoding.
     jpegQuality: model?.inputLimits?.images?.resize?.jpegQuality,
   };

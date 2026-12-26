@@ -9,6 +9,9 @@ import { Value } from "typebox/value";
 import glance, { readImage, resolveRequest } from "../extensions/pi-glance/index.ts";
 import { type Region } from "../extensions/pi-glance/bindings.ts";
 
+const agent = import.meta.resolve("@earendil-works/pi-coding-agent");
+const { normalizeToolResultImages } = await import(new URL("utils/tool-result-images.js", agent).href);
+
 async function workspace(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-glance-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
@@ -41,8 +44,8 @@ test("detects content and resolves the current model and file again on every cal
   const { file, read, resize, ctx } = await workspace(t);
   const small = await readFile("test/fixtures/exif-1.png");
   await writeFile(file, small);
-  assert.equal(resolveRequest(ctx.model).limits.maxBytes, 3_538_944);
-  resize.maxBytes = small.toString("base64").length + 3;
+  assert.equal(resolveRequest(ctx.model).limits.maxBytes, 3_538_941);
+  resize.maxBytes = small.toString("base64").length + 1;
   const request = resolveRequest(ctx.model);
   assert.equal(request.limits.maxWidth, 2000);
   assert.equal(request.limits.maxBytes, 3 * Math.ceil(small.length / 3));
@@ -69,13 +72,27 @@ test("detects content and resolves the current model and file again on every cal
   assert.equal(result.details.format, "png");
 });
 
+test("an exact Base64 limit keeps the PNG lossless and prevents a second resize by Pi", async t => {
+  const { read, resize } = await workspace(t);
+  const file = resolve("test/fixtures/exif-1.png");
+  const original = await readFile(file);
+  resize.maxBytes = original.toString("base64").length;
+
+  const result = await read(file);
+  const [image] = result.content;
+  assert.equal(image.type, "image");
+  assert.equal(image.mimeType, "image/png");
+  assert.ok(image.data.length < resize.maxBytes);
+  const png = PNG.sync.read(Buffer.from(image.data, "base64"));
+  assert.deepEqual(png.data, PNG.sync.read(original).data);
+  assert.strictEqual(await normalizeToolResultImages(result.content, { resizeOptions: resize }), result.content);
+});
+
 test("Pi default image handling preserves the overview and zoom byte-for-byte", async t => {
   const { read, resize } = await workspace(t);
   const file = resolve("test/fixtures/screen.png");
   resize.maxWidth = 1280;
   resize.maxHeight = 720;
-  const agent = import.meta.resolve("@earendil-works/pi-coding-agent");
-  const { normalizeToolResultImages } = await import(new URL("utils/tool-result-images.js", agent).href);
   const readPng = async (region?: Region) => {
     const result = await read(file, region);
     const [image, note] = result.content;

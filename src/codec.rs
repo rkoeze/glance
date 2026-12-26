@@ -117,11 +117,24 @@ fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()
 struct Output {
     bytes: Vec<u8>,
     limit: usize,
+    over_limit: bool,
+}
+
+impl Output {
+    fn attempt<E>(&mut self, encode: impl FnOnce(&mut Self) -> std::result::Result<(), E>) -> bool {
+        self.bytes.clear();
+        self.over_limit = false;
+        #[cfg(feature = "metrics")]
+        crate::metrics::encode();
+        // The PNG stream can discard a failed chunk flush on drop and still write IEND.
+        encode(self).is_ok() && !self.over_limit
+    }
 }
 
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.limit - self.bytes.len() {
+        if self.over_limit || buf.len() > self.limit - self.bytes.len() {
+            self.over_limit = true;
             return Err(io::ErrorKind::WriteZero.into());
         }
         #[cfg(feature = "metrics")]
@@ -198,6 +211,7 @@ pub(crate) fn encode(
     let mut out = Output {
         bytes: Vec::new(),
         limit: limits.max_bytes.min(crate::MAX_FILE_BYTES),
+        over_limit: false,
     };
     let verify = |bytes: Vec<u8>, format, quality| {
         let actual = inspect::complete(&bytes)?;
@@ -218,10 +232,7 @@ pub(crate) fn encode(
     };
     if limits.allowed_formats.contains(&Format::Png) {
         for compression in [png::Compression::Fast, png::Compression::Balanced] {
-            out.bytes.clear();
-            #[cfg(feature = "metrics")]
-            crate::metrics::encode();
-            if png(&mut out, meta, plan, &pixels, compression).is_ok() {
+            if out.attempt(|out| png(out, meta, plan, &pixels, compression)) {
                 return verify(out.bytes, Format::Png, None);
             }
         }
@@ -231,12 +242,7 @@ pub(crate) fn encode(
         && let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height))
     {
         let color = jpeg_samples(meta, &mut pixels)?;
-        out.bytes.clear();
-        #[cfg(feature = "metrics")]
-        crate::metrics::encode();
-        if jpeg_encoder::Encoder::new(&mut out, quality)
-            .encode(&pixels, w, h, color)
-            .is_ok()
+        if out.attempt(|out| jpeg_encoder::Encoder::new(out, quality).encode(&pixels, w, h, color))
         {
             return verify(out.bytes, Format::Jpeg, Some(quality));
         }
