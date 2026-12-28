@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import { Type } from "typebox";
-import type { Format, Region, Request, View } from "./bindings.ts";
+import type { Region, Request, View } from "./bindings.ts";
 import { prepareImage } from "./processor.ts";
 
 export function resolveRequest(model: ExtensionToolContext["model"], region?: Region): Request {
@@ -10,12 +10,9 @@ export function resolveRequest(model: ExtensionToolContext["model"], region?: Re
   const { maxWidth, maxHeight, maxBytes: base64Limit } = imageLimits(model);
   // Pi re-encodes at equality. Each group of 4 Base64 characters holds up to 3 bytes.
   const maxBytes = 3 * Math.max(0, Math.ceil(base64Limit / 4) - 1);
-  // OpenAI accepts all three still formats. For unknown providers stick to PNG/JPEG.
-  const formats: Format[] = !model || ["openai", "openai-codex", "azure-openai-responses"].includes(model.provider)
-    ? ["png", "jpeg", "webp"] : ["png", "jpeg"];
   return {
     region,
-    limits: { maxWidth, maxHeight, maxBytes, allowedFormats: formats },
+    limits: { maxWidth, maxHeight, maxBytes, allowedFormats: ["png", "jpeg", "webp"] },
     // Only a quality explicitly configured by the harness permits a new lossy encoding.
     jpegQuality: model?.inputLimits?.images?.resize?.jpegQuality,
   };
@@ -32,10 +29,9 @@ const parameters = Type.Object({
 export const readImage = defineTool<typeof parameters, View | { code: string }>({
   name: "read_image",
   label: "Read image",
-  promptSnippet: "Read an image or zoom into a rectangular region of the original.",
-  description: "Read a still PNG, JPEG or WebP. Omit region for an overview. For detail, use a rectangle " +
-    "in upright original pixels from the top left, including left/top and excluding right/bottom. " +
-    "Scale displayed coordinates back to the original before requesting a crop.",
+  promptSnippet: "Read a whole image or a crop.",
+  description: "Pass a path to read an entire PNG, JPEG or WebP image. " +
+    "To crop, specify a region in pixels from the original image's top-left corner.",
   parameters,
 
   async execute(_id, { path, region }, signal, _onUpdate, ctx) {

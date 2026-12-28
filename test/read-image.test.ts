@@ -18,7 +18,7 @@ async function workspace(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-glance-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const resize: { maxBytes?: number; maxWidth?: number; maxHeight?: number; jpegQuality?: number } = {};
-  const model = { provider: "openai", input: ["image"], inputLimits: { images: { resize } } };
+  const model = { provider: "custom", input: ["image"], inputLimits: { images: { resize } } };
   const ctx = { cwd, model } as ExtensionToolContext;
   return {
     file: join(cwd, "image.jpg"), resize, ctx,
@@ -72,6 +72,14 @@ test("detects content and resolves the current model and file again on every cal
   assert.equal(result.details.width, 3);
   assert.equal(result.details.height, 2);
   assert.equal(result.details.format, "png");
+});
+
+test("Pi preserves an in-bounds WebP for a custom provider", async t => {
+  const { read } = await workspace(t);
+  const path = resolve("test/fixtures/grid.webp");
+  const { content } = await read(path);
+  assert.deepEqual(content[0], { type: "image", mimeType: "image/webp", data: await readFile(path, "base64") });
+  assert.strictEqual(await normalizeToolResultImages(content), content);
 });
 
 test("an exact Base64 limit keeps the PNG lossless and prevents a second resize by Pi", async t => {

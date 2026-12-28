@@ -27,9 +27,15 @@ Run `npm run build` after changing Rust. The generated package is not checked in
 {"path":"screen.png","region":{"x":1200,"y":300,"width":720,"height":480}}
 ```
 
-Coordinates are integer pixels in the **upright original**, including the top and left edges and excluding the bottom and right edges. The tool returns the image and a geometry note; structured diagnostics are in `details`. Errors contain no image. Every call reopens the file, including crops.
+With just `path`, you get the whole image. Glance may scale it down to fit the model's limits, but it won't crop it.
 
-The extension resolves the active model's `inputLimits.images.resize` on each call. By default, images must fit within 2000 × 2000 pixels and stay strictly below 4.5 MiB of padded Base64 (at most 3,538,941 binary bytes). Pi may re-encode images at the exact Base64 limit. OpenAI accepts all three still formats; other providers get PNG/JPEG. New JPEG encoding is opt-in: set the model's `resize.jpegQuality` (1–100). Omitting it allows JPEG passthrough but never new lossy compression.
+Use `region` to read a rectangle from the full-size image after any automatic rotation. Starting at the top-left corner (0, 0), count `x` pixels to the right and `y` pixels down. Set `width` and `height` to the size of the rectangle in pixels.
+
+For example, if the first call returns a 3840 × 2160 image at 1280 × 720, each dimension is one third of the original. A 240 × 160 rectangle at (400, 100) on that smaller copy corresponds to 720 × 480 at (1200, 300) in the file, as in the second call above.
+
+The tool returns the image and a note with the original and returned dimensions. Structured diagnostics are in `details`. Errors contain no image. Every call reopens the file, including crops.
+
+The extension resolves the active model's `inputLimits.images.resize` on each call. By default, images must fit within 2000 × 2000 pixels and stay strictly below 4.5 MiB of padded Base64 (at most 3,538,941 binary bytes). Pi may re-encode images at the exact Base64 limit. Glance can pass through PNG, JPEG or WebP unchanged when the image already meets the request. New JPEG encoding is opt-in: set the model's `resize.jpegQuality` (1–100). Omitting it allows JPEG passthrough but never new lossy compression.
 
 ## Native library
 
