@@ -26,7 +26,8 @@ pub struct Metadata {
     pub interlaced: Option<bool>,
     pub progressive: Option<bool>,
     /// True when the codec can deliver final rows without buffering the frame.
-    pub scanline: bool,
+    #[serde(skip)]
+    pub(crate) scanline: bool,
 }
 
 #[derive(Debug)]

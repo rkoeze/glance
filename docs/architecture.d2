@@ -7,13 +7,13 @@ vars: {
   }
 }
 
-# examples/measure.rs:8,64; src/lib.rs:88,97,293,301,338
+# examples/measure.rs:8,64; src/lib.rs:88,96,272,280,314
 app: |md
   **Rust application**\
   Set limits and an optional crop.
 
   Example: `examples/measure.rs`\
-  `Request { region, limits, jpeg_quality }`
+  `Request { region, limits, allow_lossy }`
 | {shape: rectangle}
 native: |md
   **Native Glance library**\
@@ -25,17 +25,17 @@ native: |md
 | {shape: rectangle}
 app -> native: Pass path or bytes
 
-# package.json:6; extensions/pi-glance/index.ts:8,21,29,37,60
+# package.json:6; extensions/pi-glance/index.ts:8,16,22,27,35,58
 tool: |md
   **Pi extension · read_image**\
   Resolve model limits. Return Base64 and geometry.
 
   `extensions/pi-glance/index.ts`\
-  `readImage.execute` · `{ path, region? }`\
-  `resolveRequest(model, region?)` → `Request`
+  `readImage.execute` · `{ path, region?, allowLossy? }`\
+  `resolveRequest(model, region?, allowLossy?)` → `Request`
 | {shape: rectangle}
 
-# extensions/pi-glance/processor.ts:4,12,46,50; extensions/pi-glance/worker.ts:5,15
+# extensions/pi-glance/processor.ts:4,12,46,50; extensions/pi-glance/worker.ts:5,7,23,26
 worker: |md
   **Reusable Node worker**\
   Process one image at a time.
@@ -46,7 +46,7 @@ worker: |md
 | {shape: rectangle}
 tool <-> worker: "extensions/pi-glance/processor.ts\nQueue: prepareImage(path, request, signal?)\nAsync postMessage: { path, request }\nReply: { bytes, view } or { error }" {style.stroke-dash: 4}
 
-# src/lib.rs:301,311,323; extensions/pi-glance/bindings.ts:65,99; tests/workflow.rs:169
+# src/lib.rs:280,290,302; extensions/pi-glance/internal.ts:63,96; tests/workflow.rs:169
 file: |md
   **Local image**\
   Regular file · PNG, JPEG or WebP
@@ -55,20 +55,20 @@ file: |md
   `string` (Node) or `impl AsRef<Path>` (Rust)
 | {shape: stored-data}
 file -> native: "src/lib.rs · open\nRead whole file"
-file -> worker: "bindings.ts · withHeader\nRead header first"
+file -> worker: "internal.ts · withHeader\nRead header first"
 
-# Cargo.toml:7,22; scripts/build-wasm.mjs:8; extensions/pi-glance/bindings.ts:2,36,102; src/wasm.rs:47,75,98
+# Cargo.toml:7,22; scripts/build-wasm.mjs:8; extensions/pi-glance/bindings.ts:2,5; extensions/pi-glance/internal.ts:30,98; src/wasm.rs:47,75,99
 core: "" {
-  # src/inspect.rs:33,39; src/lib.rs:106,114,122
+  # src/inspect.rs:34,40; src/lib.rs:110,118,129,137; extensions/pi-glance/internal.ts:6,98
   plan: |md
     **Glance · Shared Rust core**\
     Inspect the header and check output limits.
 
     `src/inspect.rs` · `inspect(prefix, file_len)` → `Result<Inspection>`\
-    `src/lib.rs` · `Metadata::plan(&Request)` → `Result<Plan>`
+    `src/lib.rs` · internal `Metadata::plan` → `Result<Plan>`
   | {shape: rectangle}
 
-  # src/lib.rs:338; src/wasm.rs:98
+  # src/lib.rs:314,316; src/wasm.rs:99,103
   pass: |md
     **Passthrough**\
     Skip pixel decoding.
@@ -76,19 +76,19 @@ core: "" {
     `src/lib.rs` · `Source::prepare` borrows bytes\
     `src/wasm.rs` · `Header::prepare` keeps the JS buffer
   | {shape: rectangle}
-  plan -> pass: "Original fits unchanged\nOperation::Passthrough"
+  plan -> pass: "Original fits unchanged"
 
-  # src/codec.rs:8,204,233; src/render.rs:54,110,211
+  # src/codec.rs:8,177,218,231,247; src/render.rs:54,84,131,232
   pixels: |md
-    **Decode and render**\
-    Crop, orient or downsample as needed.
+    **Render and encode**\
+    Try PNG first. With permission, retry JPEG or downscale.
 
     `src/codec.rs` · `codec::prepare` and `codec::encode`\
-    `src/render.rs` · `Renderer::push` and `Renderer::finish`
+    `src/render.rs` · `Renderer::push` and `Renderer::shrink`
   | {shape: rectangle}
-  plan -> pixels: "Operation::Reencode\nor Operation::Transform"
+  plan -> pixels: "Crop, orient, resize\nor re-encode"
 
-  # src/lib.rs:191,217; src/wasm.rs:133,150; extensions/pi-glance/bindings.ts:11
+  # src/lib.rs:172,191; src/wasm.rs:134,151; extensions/pi-glance/bindings.ts:4; extensions/pi-glance/internal.ts:11
   result: |md
     **Prepared image**\
     Bytes and view metadata
@@ -97,7 +97,7 @@ core: "" {
     `src/wasm.rs` · `Prepared.bytes` and `Prepared.info()`
   | {shape: rectangle}
   pass -> result: Reuse original bytes
-  pixels -> result: Encode PNG or opt-in JPEG
+  pixels -> result: Verify dimensions and byte count
 }
-native -> core.plan: "Direct Rust calls\nSource::plan and Source::prepare"
-worker -> core.plan: "Synchronous Wasm calls\nextensions/pi-glance/bindings.ts · Request, View\nsrc/wasm.rs · Header::plan and Header::prepare"
+native -> core.plan: "Direct Rust call\nSource::prepare"
+worker -> core.plan: "Synchronous Wasm calls\nextensions/pi-glance/bindings.ts · Request, View\nsrc/wasm.rs · Header::validate and Header::prepare"

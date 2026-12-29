@@ -172,82 +172,107 @@ fn png(
     writer.finish()
 }
 
-// JPEG has no alpha channel. Never silently flatten transparency.
-fn jpeg_samples(meta: &Metadata, pixels: &mut Vec<u8>) -> Result<jpeg_encoder::ColorType> {
+// Retry each quality against the same pixels. Do not discard alpha or overwrite
+// the rendered buffer: we may still need it for a smaller PNG.
+fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
+    use jpeg_encoder::{ColorType, Encoder};
+    let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height)) else {
+        return false;
+    };
     let channels = meta.channels();
     let sample = meta.sample_size();
-    let colors = if channels <= 2 { 1 } else { 3 };
-    if channels != colors || sample == 2 {
-        let mut dest = 0;
-        for i in (0..pixels.len()).step_by(channels * sample) {
-            if channels != colors
-                && pixels[i + colors * sample..i + channels * sample]
-                    .iter()
-                    .any(|&a| a != 255)
-            {
-                return Err(Error::Constraints("JPEG cannot preserve transparency"));
-            }
-            for c in 0..colors {
-                pixels[dest] = pixels[i + c * sample];
-                dest += 1;
-            }
-        }
-        pixels.truncate(dest);
+    let stride = channels * sample;
+    if meta.alpha == Some(true)
+        && pixels
+            .chunks_exact(stride)
+            .any(|pixel| pixel[stride - sample..].iter().any(|&a| a != 255))
+    {
+        return false;
     }
-    Ok(if colors == 1 {
-        jpeg_encoder::ColorType::Luma
-    } else {
-        jpeg_encoder::ColorType::Rgb
-    })
+
+    let mut converted;
+    let (samples, color) = match (channels, sample) {
+        (1, 1) => (pixels, ColorType::Luma),
+        (3, 1) => (pixels, ColorType::Rgb),
+        (4, 1) => (pixels, ColorType::Rgba),
+        _ => {
+            // Grayscale with alpha, or big-endian 16-bit samples.
+            let colors = if channels <= 2 { 1 } else { 3 };
+            converted = Vec::with_capacity(pixels.len() / stride * colors);
+            for pixel in pixels.chunks_exact(stride) {
+                converted.extend(pixel[..colors * sample].iter().step_by(sample));
+            }
+            let color = if colors == 1 {
+                ColorType::Luma
+            } else {
+                ColorType::Rgb
+            };
+            (converted.as_slice(), color)
+        }
+    };
+    [80, 70, 55, 40]
+        .into_iter()
+        .any(|quality| out.attempt(|out| Encoder::new(out, quality).encode(samples, w, h, color)))
 }
 
 pub(crate) fn encode(
     meta: &Metadata,
     mut pixels: Vec<u8>,
-    plan: Plan,
+    initial: Plan,
     request: &Request,
 ) -> Result<PreparedImage<'static>> {
-    let limits = &request.limits;
+    let limits = request.limits;
+    let mut plan = initial;
     let mut out = Output {
         bytes: Vec::new(),
         limit: limits.max_bytes.min(crate::MAX_FILE_BYTES),
         over_limit: false,
     };
-    let verify = |bytes: Vec<u8>, format, quality| {
-        let actual = inspect::complete(&bytes)?;
-        if actual.format != format
-            || actual.orientation != 1
-            || (actual.width, actual.height) != (plan.width, plan.height)
-            || actual.width > limits.max_width
-            || actual.height > limits.max_height
-            || !limits.allowed_formats.contains(&format)
-            || bytes.len() > limits.max_bytes
+    let format = loop {
+        if [png::Compression::Fast, png::Compression::Balanced]
+            .into_iter()
+            .any(|compression| out.attempt(|out| png(out, meta, plan, &pixels, compression)))
         {
-            return Err(Error::Constraints("encoder produced a noncompliant image"));
+            break Format::Png;
         }
-        Ok(PreparedImage {
-            view: meta.view(plan, format, bytes.len(), quality),
-            bytes: bytes.into(),
-        })
+        if !request.allow_lossy {
+            return Err(Error::Constraints("lossless image exceeds the byte budget"));
+        }
+        if jpeg(&mut out, meta, plan, &pixels) {
+            break Format::Jpeg;
+        }
+
+        // Strictly decrease the longest side, fitting the original region to
+        // avoid accumulating aspect-ratio rounding errors across retries.
+        let edge = plan.width.max(plan.height) * 3 / 4;
+        if edge == 0 {
+            return Err(Error::Constraints("no encoding fits the byte budget"));
+        }
+        let (width, height) = plan.source_rect.fit(&crate::Limits {
+            max_width: edge,
+            max_height: edge,
+            ..limits
+        });
+        pixels = Renderer::shrink(meta, &pixels, plan, width, height);
+        plan.width = width;
+        plan.height = height;
     };
-    if limits.allowed_formats.contains(&Format::Png) {
-        for compression in [png::Compression::Fast, png::Compression::Balanced] {
-            if out.attempt(|out| png(out, meta, plan, &pixels, compression)) {
-                return verify(out.bytes, Format::Png, None);
-            }
-        }
-    }
-    if let Some(quality) = request.jpeg_quality
-        && limits.allowed_formats.contains(&Format::Jpeg)
-        && let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height))
+
+    let bytes = out.bytes;
+    let actual = inspect::complete(&bytes)?;
+    if actual.format != format
+        || actual.orientation != 1
+        || (actual.width, actual.height) != (plan.width, plan.height)
+        || actual.width > limits.max_width
+        || actual.height > limits.max_height
+        || bytes.len() > limits.max_bytes
     {
-        let color = jpeg_samples(meta, &mut pixels)?;
-        if out.attempt(|out| jpeg_encoder::Encoder::new(out, quality).encode(&pixels, w, h, color))
-        {
-            return verify(out.bytes, Format::Jpeg, Some(quality));
-        }
+        return Err(Error::Constraints("encoder produced a noncompliant image"));
     }
-    Err(Error::Constraints(
-        "no permitted encoding fits the byte budget",
-    ))
+    let fallback =
+        format == Format::Jpeg || (plan.width, plan.height) != (initial.width, initial.height);
+    Ok(PreparedImage {
+        view: meta.view(plan, format, bytes.len(), fallback.then_some(limits)),
+        bytes: bytes.into(),
+    })
 }

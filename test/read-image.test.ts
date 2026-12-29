@@ -5,14 +5,20 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import { PNG } from "pngjs";
+import type { TSchema } from "typebox";
 import { Value } from "typebox/value";
-import glance, { readImage, resolveRequest } from "../extensions/pi-glance/index.ts";
-import { type Region } from "../extensions/pi-glance/bindings.ts";
+import glance from "../extensions/pi-glance/index.ts";
+import type { Region, View } from "../extensions/pi-glance/bindings.ts";
 
 const agent = import.meta.resolve("@earendil-works/pi-coding-agent");
 const { normalizeToolResultImages } = await import(new URL("utils/tool-result-images.js", agent).href);
+
+const tools: unknown[] = [];
+glance({ registerTool: tool => { tools.push(tool); } } as ExtensionAPI);
+const readImage = tools[0] as ToolDefinition<TSchema, View | { code: string }>;
 
 async function workspace(t: TestContext) {
   const cwd = await mkdtemp(join(tmpdir(), "pi-glance-"));
@@ -27,35 +33,31 @@ async function workspace(t: TestContext) {
   };
 }
 
-test("only path and an optional integer region are exposed", () => {
-  const tools: unknown[] = [];
-  glance({ registerTool: tool => { tools.push(tool); } } as ExtensionAPI);
-  assert.deepEqual(tools, [readImage]);
+test("read_image exposes a path, optional integer region and optional lossy permission", () => {
+  assert.equal(tools.length, 1);
   assert.equal(readImage.name, "read_image");
   const valid = (args: unknown) => Value.Check(readImage.parameters, args);
   const path = "photo.jpg";
   const region = { x: 0, y: 1, width: 1, height: 1 };
   assert.ok(valid({ path }));
   assert.ok(valid({ path, region }));
+  assert.ok(valid({ path, allowLossy: true }));
+  assert.ok(valid({ path, region, allowLossy: false }));
   for (const invalid of [{}, { path: "" }, { path, intent: "overview" }, { path, jpegQuality: 80 },
+    { path, allowedFormats: ["png"] }, { path, allowLossy: "true" },
     { path, region: { ...region, width: 0 } }, { path, region: { ...region, y: -1 } },
     { path, region: { ...region, x: 0.5 } }]) assert.ok(!valid(invalid));
 });
 
 test("detects content and resolves the current model and file again on every call", async t => {
-  const { file, read, resize, ctx } = await workspace(t);
+  const { file, read, resize } = await workspace(t);
   const small = await readFile("test/fixtures/exif-1.png");
   await writeFile(file, small);
-  assert.equal(resolveRequest(ctx.model).limits.maxBytes, 3_538_941);
   resize.maxBytes = small.toString("base64").length + 1;
-  const request = resolveRequest(ctx.model);
-  assert.equal(request.limits.maxWidth, 2000);
-  assert.equal(request.limits.maxBytes, 3 * Math.ceil(small.length / 3));
-  assert.equal(request.jpegQuality, undefined);
   const first = await read("@image.jpg");
   assert.deepEqual(first.content[0], { type: "image", data: small.toString("base64"), mimeType: "image/png" });
-  assert.ok("operation" in first.details);
-  assert.equal(first.details.operation, "passthrough");
+  assert.ok(!("operation" in first.details));
+  assert.ok(!("binaryLen" in first.details));
   resize.maxBytes = 7;
   const impossible = await read(file);
   assert.equal(impossible.isError, true);
@@ -64,14 +66,38 @@ test("detects content and resolves the current model and file again on every cal
   assert.deepEqual(impossible.content.map((b: { type: string }) => b.type), ["text"]);
   delete resize.maxBytes;
   resize.maxWidth = 3;
-  resize.jpegQuality = 74;
-  assert.equal(resolveRequest(ctx.model).jpegQuality, 74);
   await writeFile(file, await readFile("test/fixtures/grid.webp"));
   const result = await read(file);
   assert.ok("width" in result.details);
   assert.equal(result.details.width, 3);
   assert.equal(result.details.height, 2);
   assert.equal(result.details.format, "png");
+});
+
+test("only per-call permission enables JPEG fallback, not Pi's quality setting", async t => {
+  const { file, read, resize, ctx } = await workspace(t);
+  const image = new PNG({ width: 64, height: 64 });
+  image.data.fill(255);
+  for (let y = 0; y < image.height; y++) {
+    for (let x = 0; x < image.width; x++) image.data[4 * (y * image.width + x)] = x * y;
+  }
+  await writeFile(file, PNG.sync.write(image));
+  resize.maxWidth = 63;
+  resize.maxBytes = 4000; // Enough for JPEG but not a lossless resize.
+  resize.jpegQuality = 74;
+  const failure = await read(file);
+  assert.deepEqual(failure.details, { code: "Constraints" });
+  assert.equal(failure.content[0].type, "text");
+  assert.match(failure.content[0].text, /64 × 64.*byte budget.*allowLossy: true.*region/);
+
+  const retry = await readImage.execute("call", { path: file, allowLossy: true }, undefined, undefined, ctx);
+  assert.ok("format" in retry.details);
+  assert.equal(retry.details.format, "jpeg");
+  assert.ok(!("jpegQuality" in retry.details));
+  assert.equal(retry.content[0].type, "image");
+  assert.ok(retry.content[0].data.length < resize.maxBytes);
+  assert.strictEqual(await normalizeToolResultImages(retry.content, { resizeOptions: resize }), retry.content);
+  assert.deepEqual((await read(file)).details, { code: "Constraints" });
 });
 
 test("Pi preserves an in-bounds WebP for a custom provider", async t => {
@@ -101,6 +127,10 @@ test("an exact Base64 limit keeps the PNG lossless and prevents a second resize 
 test("Pi default image handling preserves the overview and zoom byte-for-byte", async t => {
   const { read, resize } = await workspace(t);
   const file = resolve("test/fixtures/screen.png");
+  const defaults = await read(file);
+  assert.ok("width" in defaults.details);
+  assert.equal(defaults.details.width, DEFAULT_IMAGE_LIMITS.maxWidth);
+
   resize.maxWidth = 1280;
   resize.maxHeight = 720;
   const readPng = async (region?: Region) => {

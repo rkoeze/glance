@@ -1,5 +1,5 @@
 //! Host buffers stay in JS. Only headers and inputs requiring pixel work cross into Wasm.
-use crate::{Error, Inspection, Metadata, Operation, PreparedImage, Request, View, codec, inspect};
+use crate::{Error, Inspection, Metadata, PreparedImage, Request, View, codec, inspect};
 use js_sys::Uint8Array;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -37,7 +37,7 @@ fn request(value: JsValue, meta: &Metadata) -> JsResult<Request> {
         }
         .into())
     } else {
-        Err(Error::Constraints("invalid limits, output formats or JPEG quality").into())
+        Err(Error::Constraints("invalid limits or allowLossy flag").into())
     }
 }
 
@@ -72,9 +72,10 @@ impl Header {
         js(self.info()?)
     }
 
-    pub fn plan(&self, value: JsValue) -> JsResult<JsValue> {
+    pub fn validate(&self, value: JsValue) -> JsResult<()> {
         let meta = self.info()?;
-        js(&meta.plan(&request(value, meta)?)?)
+        meta.plan(&request(value, meta)?, true)?;
+        Ok(())
     }
 
     fn check(&self, bytes: &Uint8Array) -> JsResult<&Metadata> {
@@ -98,8 +99,8 @@ impl Header {
     pub fn prepare(&self, bytes: Uint8Array, value: JsValue) -> JsResult<Prepared> {
         let meta = self.check(&bytes)?;
         let request = request(value, meta)?;
-        let plan = meta.plan(&request)?;
-        if plan.operation == Operation::Passthrough {
+        let plan = meta.plan(&request, true)?;
+        if plan.passthrough {
             return Ok(Prepared {
                 view: meta.view(plan, meta.format, meta.encoded_len, None),
                 bytes,

@@ -1,5 +1,5 @@
 #![cfg(feature = "metrics")]
-use glance::{Format, Limits, Rect, Request, metrics::counts, open};
+use glance::{Limits, Rect, Request, metrics::counts, open};
 
 #[test]
 fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
@@ -12,20 +12,19 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
             max_width: metadata.width,
             max_height: metadata.height,
             max_bytes: metadata.encoded_len,
-            allowed_formats: vec![Format::Png],
         },
-        jpeg_quality: None,
+        allow_lossy: false,
     };
     let original = source.prepare(&request).unwrap();
     assert_eq!(counts().decodes, start.decodes);
     assert_eq!(counts().source_rasters, start.source_rasters);
     assert_eq!(counts().encode_attempts, start.encode_attempts);
-    assert!(original.compatible("one", "one", &request));
+    assert!(original.view.compatible("one", "one", &request));
     let replay = original.into_owned();
 
     let decoded = source.decode().unwrap();
     drop(source);
-    assert!(replay.compatible("one", "one", &request));
+    assert!(replay.view.compatible("one", "one", &request));
     assert_eq!(replay.bytes.len(), metadata.encoded_len);
     for x in [0, 1200, 2400] {
         request.region = Some(Rect {
@@ -34,7 +33,7 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
             width: 720,
             height: 480,
         });
-        let view = decoded.prepare(&request).unwrap();
+        let view = decoded.prepare(&request).unwrap().view;
         assert!(view.compatible("one", "one", &request));
         assert!(!view.compatible("one", "two", &request));
     }

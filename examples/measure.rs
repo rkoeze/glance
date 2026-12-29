@@ -98,9 +98,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "reuse" => {
-                let view = saved.as_ref().unwrap();
-                assert!(view.compatible(black_box("v1"), black_box("v1"), &job.requests[0]));
-                black_box(view.bytes.as_ref());
+                let image = saved.as_ref().unwrap();
+                assert!(
+                    image
+                        .view
+                        .compatible(black_box("v1"), black_box("v1"), &job.requests[0])
+                );
+                black_box(image.bytes.as_ref());
             }
             _ => panic!("unknown mode"),
         }
@@ -112,13 +116,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if i == job.iterations {
             let mut mapped = None;
+            let mut output_lengths = Vec::new();
             let mut save = |image: &PreparedImage| -> glance::Result<()> {
                 if let Some(rect) = job.selection {
-                    mapped = Some(image.to_original_region(rect)?);
+                    mapped = Some(image.view.to_original_region(rect)?);
                 }
                 if job.iterations != 0 {
                     fs::write(job.directory.join(views.len().to_string()), &image.bytes)?;
                 }
+                output_lengths.push(image.bytes.len());
                 views.push(json!(&image.view));
                 Ok(())
             };
@@ -142,7 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 json!({"samples":samples, "views":views, "error":error, "bytesRead":bytes_read,
-                "checksum":checksum, "counts": counts, "mapped": mapped})
+                "outputLengths":output_lengths, "checksum":checksum, "counts": counts, "mapped": mapped})
             );
         }
     }

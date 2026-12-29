@@ -6,8 +6,8 @@ import { fromBytes, inspectFile, type Request } from "../extensions/pi-glance/bi
 import { inspect } from "../extensions/pi-glance/pkg/glance.js";
 
 const fixture = (name: string) => readFileSync(`test/fixtures/${name}`);
-const png = (w = 1280, h = 720): Request => ({
-  limits: { maxWidth: w, maxHeight: h, maxBytes: 3_538_944, allowedFormats: ["png"] },
+const requestFor = (w = 1280, h = 720): Request => ({
+  limits: { maxWidth: w, maxHeight: h, maxBytes: 3_538_944 },
 });
 
 test("bounded prefix, exact limits, no host copy, overages and impossible constraints", () => {
@@ -16,17 +16,24 @@ test("bounded prefix, exact limits, no host copy, overages and impossible constr
   assert.equal(partial.needed, bytes.length);
   partial.free();
   const source = fromBytes(bytes);
-  const request = png(5, 3);
+  const metadata = source.metadata();
+  assert.equal(metadata.encodedLen, bytes.length);
+  assert.ok(!("byteLength" in source));
+  assert.ok(!("scanline" in metadata));
+  const request = requestFor(5, 3);
   request.limits.maxBytes = bytes.length;
   const image = source.prepare(request);
   assert.equal(image.bytes, bytes);
-  assert.equal(image.info().base64Len, bytes.toString("base64").length);
-  assert.equal(image.info().operation, "passthrough");
+  const view = image.info();
+  assert.ok(!("binaryLen" in view));
+  assert.ok(!("jpegQuality" in view));
+  assert.ok(!("operation" in view));
   image.free();
-  assert.equal(source.plan(png(4, 3)).operation, "transform");
-  assert.equal(source.plan(png(5, 2)).operation, "transform");
   request.limits.maxBytes--;
-  assert.equal(source.plan(request).operation, "reencode");
+  const smaller = source.prepare(request);
+  assert.ok(smaller.bytes.byteLength <= request.limits.maxBytes);
+  assert.equal(smaller.info().format, "png");
+  smaller.free();
   request.limits.maxBytes = 1;
   assert.throws(() => source.prepare(request), { name: "Constraints" });
   source.free();
@@ -40,11 +47,11 @@ test("bounded prefix, exact limits, no host copy, overages and impossible constr
 
 test("JPEG passthrough requires FF D9 at the exact end of the file", () => {
   const bytes = fixture("baseline.jpg");
-  const request = png();
-  request.limits.allowedFormats = ["jpeg"];
+  const request = requestFor();
   const source = fromBytes(bytes);
-  const image = source.prepare(request);
+  const image = source.prepare({ ...request, allowLossy: undefined });
   assert.equal(image.bytes, bytes);
+  assert.ok(image.compatible("a", "a", request));
   image.free();
   source.free();
 
@@ -66,8 +73,11 @@ test("the streaming JPEG limit does not lift the retained or buffered decode lim
   baseline.writeUInt16BE(22870, sof + 5);
   baseline.writeUInt16BE(12901, sof + 7);
   const source = fromBytes(baseline);
-  const { width, height } = source.plan(png(2000, 2000));
-  assert.deepEqual([width, height], [1128, 2000]);
+  const header = inspect(baseline, baseline.length);
+  header.validate(requestFor(2000, 2000));
+  assert.throws(() => header.validate({ ...requestFor(), allowLossy: "false" }), { name: "Constraints" });
+  assert.throws(() => header.validate(requestFor(10000, 10000)), { name: "Resource" });
+  header.free();
   assert.throws(() => source.decode(), { name: "Resource" });
   source.free();
   baseline.writeUInt16BE(20000, sof + 7);
@@ -85,13 +95,13 @@ test("shared still codecs, EXIF crops, release and retained metadata", () => {
     const meta = source.metadata();
     assert.deepEqual([meta.width, meta.height, meta.orientation], [width, height, orientation]);
     const decoded = source.decode();
-    const full = source.prepare(png());
+    const full = decoded.prepare(requestFor());
     const original = PNG.sync.read(Buffer.from(full.bytes));
     if (red) assert.deepEqual([...original.data.filter((_, i) => i % 4 === 0)], red);
     full.free();
     source.free();
     for (const x of [0, 1, 2]) {
-      const crop = decoded.prepare({ ...png(), region: { x, y: 1, width: 1, height: 2 } });
+      const crop = decoded.prepare({ ...requestFor(), region: { x, y: 1, width: 1, height: 2 } });
       const expected = new PNG({ width: 1, height: 2 });
       PNG.bitblt(original, expected, x, 1, 1, 2, 0, 0);
       assert.deepEqual(PNG.sync.read(Buffer.from(crop.bytes)).data, expected.data);
@@ -102,40 +112,71 @@ test("shared still codecs, EXIF crops, release and retained metadata", () => {
   }
 });
 
-test("transparency, interlacing and explicit JPEG policy survive the bindings", () => {
+test("lossy permission still prefers PNG and preserves transparency", () => {
   const alpha = fromBytes(fixture("alpha.png"));
-  const result = alpha.prepare(png(2, 1));
+  const result = alpha.prepare(requestFor(2, 1));
   assert.deepEqual([...PNG.sync.read(Buffer.from(result.bytes)).data], [0, 0, 255, 85, 0, 170, 85, 255]);
   result.free();
-  const jpeg = png(2, 1);
-  jpeg.limits.allowedFormats = ["jpeg"];
   const interlaced = fromBytes(fixture("interlaced.png"));
   assert.equal(interlaced.metadata().interlaced, true);
-  assert.throws(() => interlaced.prepare(jpeg), { name: "Constraints" });
-  jpeg.jpegQuality = 80;
-  assert.throws(() => alpha.prepare(jpeg), { name: "Constraints" });
-  const encoded = interlaced.prepare(jpeg);
-  assert.equal(encoded.info().format, "jpeg");
-  assert.equal(encoded.info().jpegQuality, 80);
-  assert.ok(!encoded.compatible("same", "same", { ...jpeg, jpegQuality: undefined }));
+  const encoded = interlaced.prepare({ ...requestFor(2, 1), allowLossy: true });
+  assert.equal(encoded.info().format, "png");
+  assert.ok(encoded.compatible("same", "same", requestFor(2, 1)));
   encoded.free();
   interlaced.free();
   alpha.free();
 });
 
+test("a byte-limited crop only loses detail with explicit permission", () => {
+  const input = new PNG({ width: 80, height: 80 });
+  for (let i = 0; i < input.data.length; i += 4) {
+    const x = (i / 4) % input.width;
+    const y = Math.floor(i / 4 / input.width);
+    input.data.set([x * y, x * (255 - y), x * x + y * y, 128], i);
+  }
+  const region = { x: 7, y: 4, width: 64, height: 64 };
+  const request = { ...requestFor(), region };
+  request.limits.maxBytes = 3000;
+  for (const opaque of [false, true]) {
+    if (opaque) for (let i = 3; i < input.data.length; i += 4) input.data[i] = 255;
+    const source = fromBytes(PNG.sync.write(input));
+    assert.throws(() => source.prepare(request), { name: "Constraints" });
+    const permitted = { ...request, allowLossy: true };
+    const image = source.prepare(permitted);
+    const { format, width, height } = image.info();
+    assert.ok(image.bytes.byteLength <= request.limits.maxBytes);
+    assert.ok(image.compatible("a", "a", permitted));
+    assert.ok(!image.compatible("a", "a", request));
+    assert.deepEqual(image.toOriginalRegion({ x: 0, y: 0, width, height }), region);
+    if (opaque) {
+      assert.equal(format, "jpeg");
+      assert.equal(width, region.width);
+    } else {
+      assert.equal(format, "png");
+      assert.ok(width < region.width);
+      const { data } = PNG.sync.read(Buffer.from(image.bytes));
+      for (let i = 3; i < data.length; i += 4) assert.equal(data[i], 128);
+    }
+    image.free();
+    source.free();
+  }
+});
+
 test("zoom uses original pixels; reuse checks version, view, detail and limits", () => {
   const source = fromBytes(fixture("screen.png"));
-  const overview = source.prepare(png());
+  const overview = source.prepare(requestFor());
   const region = overview.toOriginalRegion({ x: 400, y: 100, width: 240, height: 160 });
   assert.deepEqual(region, { x: 1200, y: 300, width: 720, height: 480 });
-  assert.ok(overview.compatible("a", "a", png()));
-  assert.ok(!overview.compatible("a", "b", png()));
-  assert.ok(!overview.compatible("a", "a", png(2000, 2000)));
-  assert.ok(!overview.compatible("a", "a", { ...png(), region }));
-  const low = png();
-  low.limits.maxBytes = 10;
-  assert.ok(!overview.compatible("a", "a", low));
-  const crop = source.prepare({ ...png(301), region });
+  assert.ok(overview.compatible("a", "a", requestFor()));
+  assert.ok(!overview.compatible("a", "b", requestFor()));
+  assert.ok(!overview.compatible("a", "a", requestFor(2000, 2000)));
+  assert.ok(!overview.compatible("a", "a", { ...requestFor(), region }));
+  const budget = requestFor();
+  budget.limits.maxBytes = overview.bytes.byteLength;
+  assert.ok(overview.compatible("a", "a", budget));
+  budget.limits.maxBytes--;
+  assert.ok(!overview.compatible("a", "a", budget));
+  const crop = source.prepare({ ...requestFor(301), region });
   assert.deepEqual(crop.toOriginalRegion({ x: 1, y: 1, width: 1, height: 1 }),
     { x: 1202, y: 302, width: 3, height: 3 });
   crop.free();

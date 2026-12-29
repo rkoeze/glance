@@ -83,13 +83,12 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
     pub max_width: u32,
     pub max_height: u32,
     pub max_bytes: usize,
-    pub allowed_formats: Vec<Format>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,33 +96,26 @@ pub struct Limits {
 pub struct Request {
     pub region: Option<Rect>,
     pub limits: Limits,
-    /// Exact quality, 1..=100. None never permits a new lossy encoding.
-    pub jpeg_quality: Option<u8>,
+    /// Permit JPEG encoding and further downsampling to meet the byte budget.
+    #[serde(default, deserialize_with = "optional_bool")]
+    pub allow_lossy: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Operation {
-    Passthrough,
-    Reencode,
-    Transform,
+// JS callers can pass an explicit `undefined` instead of omitting the field.
+fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Plan {
-    pub operation: Operation,
-    pub width: u32,
-    pub height: u32,
-    pub source_rect: Rect,
+#[derive(Clone, Copy)]
+struct Plan {
+    passthrough: bool,
+    width: u32,
+    height: u32,
+    source_rect: Rect,
 }
 
 impl Metadata {
-    pub fn plan(&self, request: &Request) -> Result<Plan> {
-        self.plan_view(request, true)
-    }
-
-    fn plan_view(&self, request: &Request, original_available: bool) -> Result<Plan> {
+    fn plan(&self, request: &Request, original_available: bool) -> Result<Plan> {
         let limits = &request.limits;
         let full = Rect::full(self.width, self.height);
         let rect = request.region.unwrap_or(full);
@@ -133,30 +125,19 @@ impl Metadata {
                 "dimensions and byte budget must be positive",
             ));
         }
-        if matches!(request.jpeg_quality, Some(0 | 101..)) {
-            return Err(Error::Constraints("JPEG quality must be 1–100"));
-        }
         let (width, height) = rect.fit(limits);
-        let operation = if rect != full
-            || self.orientation != 1
-            || (width, height) != (self.width, self.height)
-        {
-            Operation::Transform
-        } else if original_available
-            && self.encoded_len <= limits.max_bytes
-            && limits.allowed_formats.contains(&self.format)
-        {
-            Operation::Passthrough
-        } else {
-            Operation::Reencode
-        };
-        if operation != Operation::Passthrough {
-            if !(limits.allowed_formats.contains(&Format::Png)
-                || (limits.allowed_formats.contains(&Format::Jpeg)
-                    && request.jpeg_quality.is_some()
-                    && width.max(height) <= u16::MAX.into()))
-            {
-                return Err(Error::Constraints("no permitted encoder"));
+        let passthrough = original_available
+            && rect == full
+            && self.orientation == 1
+            && (width, height) == (self.width, self.height)
+            && self.encoded_len <= limits.max_bytes;
+        if !passthrough {
+            // PNG needs 57 bytes for the signature, IHDR, IDAT and IEND before
+            // counting any image data. Our JPEG headers are larger.
+            if limits.max_bytes <= 57 {
+                return Err(Error::Constraints(
+                    "byte budget cannot fit the image headers",
+                ));
             }
             if u64::from(width) * u64::from(height) > 32_000_000 {
                 return Err(Error::Resource("output raster exceeds 32 MP"));
@@ -166,7 +147,7 @@ impl Metadata {
             }
         }
         Ok(Plan {
-            operation,
+            passthrough,
             width,
             height,
             source_rect: rect,
@@ -205,26 +186,20 @@ impl PreparedImage<'_> {
     }
 }
 
-impl std::ops::Deref for PreparedImage<'_> {
-    type Target = View;
-    fn deref(&self) -> &View {
-        &self.view
-    }
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub format: Format,
     pub width: u32,
     pub height: u32,
-    pub binary_len: usize,
-    pub base64_len: usize,
     pub source_width: u32,
     pub source_height: u32,
     pub source_rect: Rect,
-    pub operation: Operation,
-    pub jpeg_quality: Option<u8>,
+    #[serde(skip)]
+    binary_len: usize,
+    // Only an opt-in fallback may have sacrificed detail to meet this budget.
+    #[serde(skip)]
+    fallback_limits: Option<Limits>,
 }
 
 impl View {
@@ -259,27 +234,31 @@ impl View {
         !saved_version.is_empty()
             && saved_version == current_version
             && self.source_rect == rect
-            && (self.width, self.height) == rect.fit(&request.limits)
             && self.binary_len <= request.limits.max_bytes
-            && request.limits.allowed_formats.contains(&self.format)
-            && !matches!(request.jpeg_quality, Some(0 | 101..))
-            && (self.jpeg_quality.is_none() || self.jpeg_quality == request.jpeg_quality)
+            && match self.fallback_limits {
+                Some(limits) => request.allow_lossy && request.limits == limits,
+                None => (self.width, self.height) == rect.fit(&request.limits),
+            }
     }
 }
 
 impl Metadata {
-    fn view(&self, plan: Plan, format: Format, binary_len: usize, quality: Option<u8>) -> View {
+    fn view(
+        &self,
+        plan: Plan,
+        format: Format,
+        binary_len: usize,
+        fallback_limits: Option<Limits>,
+    ) -> View {
         View {
             format,
             width: plan.width,
             height: plan.height,
-            binary_len,
-            base64_len: binary_len.div_ceil(3) * 4,
             source_width: self.width,
             source_height: self.height,
             source_rect: plan.source_rect,
-            operation: plan.operation,
-            jpeg_quality: quality,
+            binary_len,
+            fallback_limits,
         }
     }
 }
@@ -331,13 +310,10 @@ impl Source<'_> {
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
-    pub fn plan(&self, request: &Request) -> Result<Plan> {
-        self.metadata.plan(request)
-    }
 
     pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'_>> {
-        let plan = self.plan(request)?;
-        if plan.operation == Operation::Passthrough {
+        let plan = self.metadata.plan(request, true)?;
+        if plan.passthrough {
             return Ok(PreparedImage {
                 view: self
                     .metadata
@@ -365,7 +341,7 @@ impl Decoded {
     }
 
     pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'static>> {
-        let plan = self.metadata.plan_view(request, false)?;
+        let plan = self.metadata.plan(request, false)?;
         let mut render = render::Renderer::new(&self.metadata, plan);
         for row in self.pixels.chunks_exact(self.metadata.stride()) {
             render.push(row);

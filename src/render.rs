@@ -73,18 +73,39 @@ impl Renderer {
         } else {
             (plan.width, plan.height)
         };
-        let channels = meta.channels();
-        let sample_size = meta.sample_size();
-        let scaled = (width, height) != (rect.width, rect.height);
         #[cfg(feature = "metrics")]
         if (width, height) == (meta.stored_width, meta.stored_height) {
             crate::metrics::source_raster();
         }
+        Self::for_rect(meta, rect, width, height, meta.orientation)
+    }
+
+    // The rendered buffer is already cropped and upright. Do not reapply EXIF.
+    pub(crate) fn shrink(
+        meta: &Metadata,
+        pixels: &[u8],
+        from: Plan,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        let rect = Rect::full(from.width, from.height);
+        let mut render = Self::for_rect(meta, rect, width, height, 1);
+        let stride = from.width as usize * meta.channels() * meta.sample_size();
+        for row in pixels.chunks_exact(stride) {
+            render.push(row);
+        }
+        render.finish()
+    }
+
+    fn for_rect(meta: &Metadata, rect: Rect, width: u32, height: u32, orientation: u8) -> Self {
+        let channels = meta.channels();
+        let sample_size = meta.sample_size();
+        let scaled = (width, height) != (rect.width, rect.height);
         Self {
             rect,
             width,
             height,
-            orientation: meta.orientation,
+            orientation,
             channels,
             sample_size,
             row: 0,

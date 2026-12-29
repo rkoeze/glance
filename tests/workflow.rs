@@ -1,19 +1,16 @@
-use glance::{
-    Error, Format, Inspection, Limits, Operation, Rect, Request, from_bytes, inspect, open,
-};
+use glance::{Error, Format, Inspection, Limits, Rect, Request, from_bytes, inspect, open};
 use serde::Deserialize;
 use std::{borrow::Cow, io::Cursor};
 
-fn png_request(w: u32, h: u32) -> Request {
+fn image_request(w: u32, h: u32) -> Request {
     Request {
         region: None,
         limits: Limits {
             max_width: w,
             max_height: h,
             max_bytes: 3_538_944,
-            allowed_formats: vec![Format::Png],
         },
-        jpeg_quality: None,
+        allow_lossy: false,
     }
 }
 
@@ -53,21 +50,24 @@ fn boundaries() {
         Inspection::NeedMore(_)
     ));
     let source = from_bytes(bytes).unwrap();
-    let mut req = png_request(5, 3);
+    let mut req = image_request(5, 3);
     req.limits.max_bytes = bytes.len();
     let image = source.prepare(&req).unwrap();
-    assert_eq!(image.operation, Operation::Passthrough);
     assert!(matches!(image.bytes, Cow::Borrowed(_)));
     assert_eq!(image.bytes.as_ptr(), bytes.as_ptr());
-    assert_eq!(image.base64_len, bytes.len().div_ceil(3) * 4);
+    assert_eq!(image.bytes.len(), bytes.len());
+    let view = serde_json::to_value(&image.view).unwrap();
+    assert!(view.get("binaryLen").is_none());
+    assert!(view.get("jpegQuality").is_none());
+    assert!(image.view.compatible("v1", "v1", &req));
     req.limits.max_width -= 1;
-    assert_eq!(source.plan(&req).unwrap().operation, Operation::Transform);
+    assert_eq!(source.prepare(&req).unwrap().view.width, 4);
     req.limits.max_width += 1;
     req.limits.max_height -= 1;
-    assert_eq!(source.plan(&req).unwrap().operation, Operation::Transform);
+    assert_eq!(source.prepare(&req).unwrap().view.height, 2);
     req.limits.max_height += 1;
     req.limits.max_bytes -= 1;
-    assert_eq!(source.plan(&req).unwrap().operation, Operation::Reencode);
+    assert!(!image.view.compatible("v1", "v1", &req));
     // A full fast-PNG buffer must not prevent the smaller balanced encoding.
     let smaller = source.prepare(&req).unwrap();
     assert!(smaller.bytes.len() <= req.limits.max_bytes);
@@ -104,7 +104,7 @@ fn boundaries() {
     ] {
         req.region = Some(r);
         assert!(matches!(
-            source.plan(&req),
+            source.prepare(&req),
             Err(Error::InvalidRegion {
                 width: 5,
                 height: 3
@@ -134,8 +134,8 @@ fn still_formats_upright_crops_and_retained_pixels() {
             (case.width, case.height, case.orientation)
         );
         let decoded = src.decode().unwrap();
-        let mut req = png_request(20, 20);
-        let all = pixels(&src.prepare(&req).unwrap().bytes);
+        let mut req = image_request(20, 20);
+        let all = pixels(&decoded.prepare(&req).unwrap().bytes);
         if let Some(red) = &case.red {
             assert_eq!(all.iter().step_by(3).copied().collect::<Vec<_>>(), *red);
         }
@@ -167,8 +167,8 @@ fn still_formats_upright_crops_and_retained_pixels() {
 #[test]
 fn zoom_and_reuse() {
     let src = open("test/fixtures/screen.png").unwrap();
-    let mut req = png_request(1280, 720);
-    let overview = src.prepare(&req).unwrap();
+    let mut req = image_request(1280, 720);
+    let overview = src.prepare(&req).unwrap().view;
     let panel = Rect {
         x: 400,
         y: 100,
@@ -187,7 +187,7 @@ fn zoom_and_reuse() {
     );
     assert!(overview.compatible("v1", "v1", &req));
     assert!(!overview.compatible("v1", "v2", &req));
-    assert!(!overview.compatible("v1", "v1", &png_request(2000, 2000)));
+    assert!(!overview.compatible("v1", "v1", &image_request(2000, 2000)));
     req.region = Some(region);
     assert!(!overview.compatible("v1", "v1", &req));
     let crop = src.prepare(&req).unwrap();
@@ -197,7 +197,7 @@ fn zoom_and_reuse() {
         assert_eq!(row, &expected[i..i + row.len()]);
     }
     req.limits.max_width = 301;
-    let reduced = src.prepare(&req).unwrap();
+    let reduced = src.prepare(&req).unwrap().view;
     assert_eq!(
         reduced
             .to_original_region(Rect {
@@ -219,7 +219,7 @@ fn zoom_and_reuse() {
 #[test]
 fn fractional_area_depth_transparency_and_lossy_policy() {
     let alpha = open("test/fixtures/alpha.png").unwrap();
-    let mut req = png_request(2, 1);
+    let mut req = image_request(2, 1);
     assert_eq!(
         pixels(&alpha.prepare(&req).unwrap().bytes),
         [0, 0, 255, 85, 0, 170, 85, 255]
@@ -229,24 +229,100 @@ fn fractional_area_depth_transparency_and_lossy_policy() {
     let interlaced = open("test/fixtures/interlaced.png").unwrap();
     assert_eq!(interlaced.metadata().interlaced, Some(true));
     assert_eq!(pixels(&interlaced.prepare(&req).unwrap().bytes), [7, 9]);
-    req.limits.allowed_formats = vec![Format::Jpeg];
-    assert!(matches!(gray.prepare(&req), Err(Error::Constraints(_))));
-    req.jpeg_quality = Some(80);
-    assert_eq!(gray.prepare(&req).unwrap().format, Format::Jpeg);
-    assert!(matches!(alpha.prepare(&req), Err(Error::Constraints(_))));
+    req.allow_lossy = true;
+    assert_eq!(gray.prepare(&req).unwrap().view.format, Format::Png);
+    assert_eq!(alpha.prepare(&req).unwrap().view.format, Format::Png);
     let webp = open("test/fixtures/grid.webp").unwrap();
-    req.limits = Limits {
-        max_width: 5,
-        max_height: 3,
-        max_bytes: 999,
-        allowed_formats: vec![Format::Webp],
-    };
-    assert_eq!(
-        webp.prepare(&req).unwrap().operation,
-        Operation::Passthrough
-    );
+    req = image_request(5, 3);
+    let image = webp.prepare(&req).unwrap();
+    assert!(matches!(image.bytes, Cow::Borrowed(_)));
     req.limits.max_width = 4;
-    assert!(matches!(webp.prepare(&req), Err(Error::Constraints(_))));
+    assert_eq!(webp.prepare(&req).unwrap().view.format, Format::Png);
+}
+
+#[test]
+fn lossy_retries_require_permission_and_preserve_the_source_mapping() {
+    let mut input = Vec::new();
+    let mut encoder = png::Encoder::new(&mut input, 64, 64);
+    encoder.set_color(png::ColorType::Rgb);
+    let pixels: Vec<u8> = (0..64)
+        .flat_map(|y| (0..64).flat_map(move |x| [(x * y) as u8, 255, 255]))
+        .collect();
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&pixels)
+        .unwrap();
+    let source = from_bytes(&input).unwrap();
+    let mut req: Request =
+        serde_json::from_str(r#"{"limits":{"maxWidth":63,"maxHeight":64,"maxBytes":3000}}"#)
+            .unwrap();
+    assert!(!req.allow_lossy);
+    assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+
+    req.allow_lossy = true;
+    let first = source.prepare(&req).unwrap();
+    assert_eq!(first.view.format, Format::Jpeg);
+    assert_eq!((first.view.width, first.view.height), (63, 63));
+    req.limits.max_bytes = first.bytes.len() - 1;
+    let retry = source.prepare(&req).unwrap();
+    assert_eq!(retry.view.format, Format::Jpeg);
+    assert_eq!((retry.view.width, retry.view.height), (63, 63));
+    assert!(retry.bytes.len() <= req.limits.max_bytes);
+    assert!(retry.view.compatible("v1", "v1", &req));
+    req.allow_lossy = false;
+    assert!(!retry.view.compatible("v1", "v1", &req));
+
+    req.allow_lossy = true;
+    req.limits.max_bytes = 1000;
+    let small = source.prepare(&req).unwrap();
+    assert!(small.bytes.len() <= req.limits.max_bytes);
+    assert!(small.view.width < 63);
+    assert_eq!(small.view.width, small.view.height);
+    assert_eq!(small.view.source_rect.width, 64);
+    assert_eq!(
+        source.decode().unwrap().prepare(&req).unwrap().bytes,
+        small.bytes
+    );
+    assert!(small.view.compatible("v1", "v1", &req));
+    req.limits.max_bytes = 3000;
+    assert!(!small.view.compatible("v1", "v1", &req));
+    req.limits.max_bytes = 60; // Above the header check, but cannot fit even 1 × 1.
+    assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+}
+
+#[test]
+fn downscaled_overview_maps_back_to_upright_original_pixels() {
+    let source = open("test/fixtures/exif-6.png").unwrap();
+    let direct = source.prepare(&image_request(2, 3)).unwrap();
+    let mut req = image_request(3, 5);
+    req.allow_lossy = true;
+    req.limits.max_bytes = 103; // Balanced PNG fits at 2 × 3, not at 3 × 5.
+    let smaller = source.prepare(&req).unwrap();
+    assert_eq!((smaller.view.width, smaller.view.height), (2, 3));
+    assert_eq!(pixels(&smaller.bytes), pixels(&direct.bytes));
+
+    // One overview pixel covers six original pixels, not one averaged sample.
+    let region = smaller
+        .view
+        .to_original_region(Rect {
+            x: 1,
+            y: 1,
+            width: 1,
+            height: 1,
+        })
+        .unwrap();
+    let crop = source
+        .prepare(&Request {
+            region: Some(region),
+            allow_lossy: false,
+            ..req
+        })
+        .unwrap();
+    assert_eq!(crop.view.format, Format::Png);
+    assert_eq!((crop.view.width, crop.view.height), (2, 3));
+    let red: Vec<_> = pixels(&crop.bytes).into_iter().step_by(3).collect();
+    assert_eq!(red, [7, 2, 8, 3, 9, 4]);
 }
 
 #[test]
@@ -276,12 +352,9 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
     let mut baseline = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
     resize_header(&mut baseline, 12901, 22870);
     let source = from_bytes(&baseline).unwrap();
-    let plan = source.plan(&png_request(2000, 2000)).unwrap();
-    assert!(source.metadata().scanline);
-    assert_eq!((plan.width, plan.height), (1128, 2000));
     assert!(matches!(source.decode(), Err(Error::Resource(_))));
     assert!(matches!(
-        source.plan(&png_request(10000, 10000)),
+        source.prepare(&image_request(10000, 10000)),
         Err(Error::Resource(_))
     ));
 
@@ -296,9 +369,8 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
     assert!(matches!(from_bytes(&split), Err(Error::Resource(_))));
     resize_header(&mut split, 9000, 9000);
     let source = from_bytes(&split).unwrap();
-    assert!(!source.metadata().scanline);
     assert!(matches!(
-        source.plan(&png_request(2000, 2000)),
+        source.prepare(&image_request(2000, 2000)),
         Err(Error::Resource(_))
     ));
 
