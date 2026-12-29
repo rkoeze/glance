@@ -326,16 +326,62 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
 }
 
 #[test]
-fn jpeg_requires_a_terminal_end_marker() {
+fn jpeg_trailers_do_not_count_toward_the_output_budget() {
     let mut jpeg = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
-    // An APP segment can contain FF D9, for example at the end of a thumbnail.
+    // An embedded thumbnail ends before the primary image's first scan.
     jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
-    from_bytes(&jpeg).unwrap();
-    let truncated = &jpeg[..jpeg.len() - 2];
-    assert!(matches!(from_bytes(truncated), Err(Error::Corrupt)));
+    let mut req = image_request(5, 3);
+    req.limits.max_bytes = jpeg.len();
+    for trailer in [
+        b"\0".as_slice(),
+        b"Image_UTC_Data\0SEFH\0SEFT",
+        b"extra\xff\xd9data",
+    ] {
+        let file = [jpeg.as_slice(), trailer].concat();
+        let source = from_bytes(&file).unwrap();
+        assert_eq!(source.metadata().encoded_len, file.len());
+        let image = source.prepare(&req).unwrap();
+        assert!(matches!(image.bytes, Cow::Borrowed(_)));
+        assert_eq!(image.bytes.as_ptr(), file.as_ptr());
+        assert_eq!(image.bytes.as_ref(), jpeg);
+        assert!(image.view.compatible("v1", "v1", &req));
+        let mut tighter = req.clone();
+        tighter.limits.max_bytes -= 1;
+        assert!(!image.view.compatible("v1", "v1", &tighter));
+        assert_eq!(source.prepare(&tighter).unwrap().view.format, Format::Png);
+    }
+}
 
-    jpeg.push(0);
-    assert!(matches!(from_bytes(&jpeg), Err(Error::Corrupt)));
+#[test]
+fn jpeg_trailers_preserve_progressive_scans() {
+    let jpeg = include_bytes!("../test/fixtures/progressive.jpg");
+    let file = [jpeg.as_slice(), &[0; 8192]].concat();
+    let source = from_bytes(&file).unwrap();
+    let req = image_request(2, 2);
+    let original = from_bytes(jpeg).unwrap();
+    let expected = original.prepare(&req).unwrap();
+    assert_eq!(source.prepare(&req).unwrap().bytes, expected.bytes);
+    let decoded = source.decode().unwrap();
+    assert_eq!(decoded.metadata().encoded_len, file.len());
+    assert_eq!(decoded.prepare(&req).unwrap().bytes, expected.bytes);
+}
+
+#[test]
+fn jpeg_requires_the_primary_image_end_marker() {
+    let mut jpeg = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
+    jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
+    let truncated = &jpeg[..jpeg.len() - 2];
+    for suffix in [
+        b"".as_slice(),
+        b"\xff",
+        b"\xff\x00\xd9",               // Escaped FF, not a marker.
+        b"\xff\xfe\x00\x05\xff\xd9\0", // EOI inside a comment after the scan.
+        b"\xff\xfe\x00\x01\xff\xd9\0", // Invalid segment length.
+        b"\xff\xfe\xff\xff\xff\xd9\0", // Truncated segment.
+    ] {
+        let file = [truncated, suffix].concat();
+        assert!(matches!(from_bytes(&file), Err(Error::Corrupt)));
+    }
 }
 
 #[test]

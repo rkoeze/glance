@@ -45,7 +45,7 @@ test("bounded prefix, exact limits, no host copy, overages and impossible constr
   assert.ok(retained.bytesRead < retained.metadata.encodedLen);
 });
 
-test("JPEG passthrough requires FF D9 at the exact end of the file", () => {
+test("JPEG passthrough borrows only the primary image, not the file trailer", () => {
   const bytes = fixture("baseline.jpg");
   const request = requestFor();
   const source = fromBytes(bytes);
@@ -55,13 +55,40 @@ test("JPEG passthrough requires FF D9 at the exact end of the file", () => {
   image.free();
   source.free();
 
+  request.limits.maxBytes = bytes.length;
+  for (const trailer of [Buffer.alloc(8192), Buffer.from("Image_UTC_Data\0SEFT")]) {
+    const file = Buffer.concat([bytes, trailer]);
+    const source = fromBytes(file);
+    assert.equal(source.metadata().encodedLen, file.length);
+    const trimmed = source.prepare(request);
+    assert.equal(trimmed.bytes.buffer, file.buffer);
+    assert.equal(trimmed.bytes.byteOffset, file.byteOffset);
+    assert.deepEqual(Buffer.from(trimmed.bytes), bytes);
+    assert.ok(trimmed.compatible("a", "a", request));
+    const tighter = { limits: { ...request.limits, maxBytes: bytes.length - 1 } };
+    assert.ok(!trimmed.compatible("a", "a", tighter));
+    const decoded = source.decode();
+    const retained = decoded.prepare(requestFor(2, 2));
+    const direct = source.prepare(requestFor(2, 2));
+    assert.equal(direct.info().format, "png");
+    assert.deepEqual(retained.bytes, direct.bytes);
+    direct.free();
+    retained.free();
+    decoded.free();
+    trimmed.free();
+    source.free();
+  }
+});
+
+test("JPEG thumbnails cannot hide a missing primary end marker", () => {
+  const bytes = fixture("baseline.jpg");
+  const app = Buffer.of(0xff, 0xef, 0, 4, 0xff, 0xd9);
   for (const invalid of [
     bytes.subarray(0, -2),
-    Buffer.concat([bytes, Buffer.of(0)]),
-    Buffer.concat([bytes, Buffer.from("trailing data")]),
+    Buffer.concat([bytes.subarray(0, 2), app, bytes.subarray(2, -2)]),
   ]) {
     const bad = fromBytes(invalid);
-    assert.throws(() => bad.prepare(request), { name: "Corrupt" });
+    assert.throws(() => bad.prepare(requestFor()), { name: "Corrupt" });
     assert.throws(() => bad.decode(), { name: "Corrupt" });
     bad.free();
   }
@@ -80,6 +107,18 @@ test("the streaming JPEG limit does not lift the retained or buffered decode lim
   header.free();
   assert.throws(() => source.decode(), { name: "Resource" });
   source.free();
+
+  // A file larger than the byte budget might still fit without rendering a
+  // 295 MP raster. Header-only validation must wait for the JPEG end marker.
+  const padded = Buffer.concat([baseline, Buffer.of(0)]);
+  const large = inspect(baseline, padded.length);
+  const request = requestFor(12901, 22870);
+  request.limits.maxBytes = baseline.length;
+  large.validate(request);
+  const original = large.prepare(padded, request);
+  assert.deepEqual(Buffer.from(original.bytes), baseline);
+  original.free();
+  large.free();
   baseline.writeUInt16BE(20000, sof + 7);
   assert.throws(() => fromBytes(baseline), { name: "Resource" });
   const progressive = fixture("progressive.jpg");

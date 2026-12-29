@@ -7,7 +7,7 @@ vars: {
   }
 }
 
-# examples/measure.rs:8,64; src/lib.rs:88,96,272,280,314
+# examples/measure.rs:8,64; src/lib.rs:88,96,271,280,316
 app: |md
   **Rust application**\
   Set limits and an optional crop.
@@ -57,9 +57,9 @@ file: |md
 file -> native: "src/lib.rs · open\nRead whole file"
 file -> worker: "internal.ts · withHeader\nRead header first"
 
-# Cargo.toml:7,22; scripts/build-wasm.mjs:8; extensions/pi-glance/bindings.ts:2,5; extensions/pi-glance/internal.ts:30,98; src/wasm.rs:47,75,99
+# Cargo.toml:7,22; scripts/build-wasm.mjs:8; extensions/pi-glance/bindings.ts:2,5; extensions/pi-glance/internal.ts:30,98; src/wasm.rs:54,81,113
 core: "" {
-  # src/inspect.rs:34,40; src/lib.rs:110,118,129,137; extensions/pi-glance/internal.ts:6,98
+  # src/inspect.rs:37,43; src/lib.rs:110,118,129,136; extensions/pi-glance/internal.ts:6,98
   plan: |md
     **Glance · Shared Rust core**\
     Inspect the header and check output limits.
@@ -68,15 +68,15 @@ core: "" {
     `src/lib.rs` · internal `Metadata::plan` → `Result<Plan>`
   | {shape: rectangle}
 
-  # src/lib.rs:314,316; src/wasm.rs:99,103
+  # src/inspect.rs:67,97; src/lib.rs:272,303,316,318; src/wasm.rs:106,113,118
   pass: |md
     **Passthrough**\
-    Skip pixel decoding.
+    Skip pixel decoding and omit JPEG trailers.
 
     `src/lib.rs` · `Source::prepare` borrows bytes\
     `src/wasm.rs` · `Header::prepare` keeps the JS buffer
   | {shape: rectangle}
-  plan -> pass: "Original fits unchanged"
+  plan -> pass: "Image fits without re-encoding"
 
   # src/codec.rs:8,177,218,231,247; src/render.rs:54,84,131,232
   pixels: |md
@@ -88,7 +88,7 @@ core: "" {
   | {shape: rectangle}
   plan -> pixels: "Crop, orient, resize\nor re-encode"
 
-  # src/lib.rs:172,191; src/wasm.rs:134,151; extensions/pi-glance/bindings.ts:4; extensions/pi-glance/internal.ts:11
+  # src/lib.rs:171,190; src/wasm.rs:151,168; extensions/pi-glance/bindings.ts:4; extensions/pi-glance/internal.ts:11
   result: |md
     **Prepared image**\
     Bytes and view metadata
@@ -96,7 +96,7 @@ core: "" {
     `src/lib.rs` · `PreparedImage { bytes, view: View }`\
     `src/wasm.rs` · `Prepared.bytes` and `Prepared.info()`
   | {shape: rectangle}
-  pass -> result: Reuse original bytes
+  pass -> result: Reuse original image bytes
   pixels -> result: Verify dimensions and byte count
 }
 native -> core.plan: "Direct Rust call\nSource::prepare"

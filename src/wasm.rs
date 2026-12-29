@@ -1,5 +1,5 @@
-//! Host buffers stay in JS. Only headers and inputs requiring pixel work cross into Wasm.
-use crate::{Error, Inspection, Metadata, PreparedImage, Request, View, codec, inspect};
+//! Host buffers stay in JS unless pixel work or a JPEG trailer scan needs the full input.
+use crate::{Error, Inspection, Metadata, PreparedImage, Request, View, codec};
 use js_sys::Uint8Array;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -41,6 +41,12 @@ fn request(value: JsValue, meta: &Metadata) -> JsResult<Request> {
     }
 }
 
+fn copy_input(bytes: &Uint8Array) -> Vec<u8> {
+    #[cfg(feature = "metrics")]
+    crate::metrics::copied(bytes.length() as usize);
+    bytes.to_vec()
+}
+
 #[wasm_bindgen]
 pub struct Header(Inspection);
 
@@ -74,11 +80,17 @@ impl Header {
 
     pub fn validate(&self, value: JsValue) -> JsResult<()> {
         let meta = self.info()?;
-        meta.plan(&request(value, meta)?, true)?;
+        // A JPEG trailer may put the file over budget even when the image
+        // fits. Use a lower bound until prepare can check the complete input.
+        let min_len = meta
+            .jpeg_scan_start
+            .map_or(meta.encoded_len, |start| start + 2);
+        meta.plan(&request(value, meta)?, Some(min_len))?;
         Ok(())
     }
 
-    fn check(&self, bytes: &Uint8Array) -> JsResult<&Metadata> {
+    // Reuse any bytes copied for a JPEG scan if we also need to decode.
+    fn check(&self, bytes: &Uint8Array) -> JsResult<(&Metadata, Option<Vec<u8>>)> {
         let meta = self.info()?;
         let len = bytes.length();
         if len as usize != meta.encoded_len {
@@ -89,34 +101,39 @@ impl Header {
             crate::Format::Jpeg => 2,
             crate::Format::Webp => 0,
         };
-        let end = bytes.subarray(len.saturating_sub(tail), len).to_vec();
-        #[cfg(feature = "metrics")]
-        crate::metrics::copied(end.len());
-        inspect::check_end(meta.format, &end)?;
-        Ok(meta)
+        let end = copy_input(&bytes.subarray(len.saturating_sub(tail), len));
+        let mut copied = None;
+        let image_len = meta.image_len(&end, || copied.insert(copy_input(bytes)))?;
+        if let Some(input) = &mut copied {
+            input.truncate(image_len);
+        }
+        Ok((meta, copied))
     }
 
     pub fn prepare(&self, bytes: Uint8Array, value: JsValue) -> JsResult<Prepared> {
-        let meta = self.check(&bytes)?;
+        let (meta, copied) = self.check(&bytes)?;
         let request = request(value, meta)?;
-        let plan = meta.plan(&request, true)?;
+        let len = copied.as_ref().map_or(meta.encoded_len, Vec::len);
+        let plan = meta.plan(&request, Some(len))?;
         if plan.passthrough {
             return Ok(Prepared {
-                view: meta.view(plan, meta.format, meta.encoded_len, None),
-                bytes,
+                view: meta.view(plan, meta.format, len, None),
+                bytes: if len == meta.encoded_len {
+                    bytes
+                } else {
+                    bytes.subarray(0, len as u32)
+                },
             });
         }
-        #[cfg(feature = "metrics")]
-        crate::metrics::copied(meta.encoded_len);
-        Ok(codec::prepare(meta, &bytes.to_vec(), plan, &request)?.into())
+        let input = copied.unwrap_or_else(|| copy_input(&bytes));
+        Ok(codec::prepare(meta, &input, plan, &request)?.into())
     }
 
     pub fn decode(&self, bytes: Uint8Array) -> JsResult<Decoded> {
-        let meta = self.check(&bytes)?;
+        let (meta, copied) = self.check(&bytes)?;
         meta.check_decode_budget(true)?;
-        #[cfg(feature = "metrics")]
-        crate::metrics::copied(meta.encoded_len);
-        Ok(Decoded(codec::decode(meta, &bytes.to_vec())?))
+        let input = copied.unwrap_or_else(|| copy_input(&bytes));
+        Ok(Decoded(codec::decode(meta, &input)?))
     }
 }
 

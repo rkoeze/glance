@@ -66,7 +66,7 @@ fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()
             reader.finish().map_err(|_| Error::Corrupt)?;
         }
         Format::Jpeg => {
-            let (mut reader, _, scanline) = inspect::jpeg_reader(bytes)?;
+            let (mut reader, _, scanline, _) = inspect::jpeg_reader(bytes)?;
             if scanline != meta.scanline
                 || reader.dimensions() != Some((size.0 as usize, size.1 as usize))
             {
@@ -259,8 +259,9 @@ pub(crate) fn encode(
     };
 
     let bytes = out.bytes;
-    let actual = inspect::complete(&bytes)?;
-    if actual.format != format
+    let (actual, image_len) = inspect::complete(&bytes)?;
+    if image_len != bytes.len()
+        || actual.format != format
         || actual.orientation != 1
         || (actual.width, actual.height) != (plan.width, plan.height)
         || actual.width > limits.max_width

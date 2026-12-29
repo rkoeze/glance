@@ -2,7 +2,9 @@
 
 Prepare a still PNG, JPEG or WebP for an image-capable model. The native Rust library and Pi's Node worker share the same Rust code. No model, API key, network or image cache is involved in processing a file.
 
-File paths must resolve to regular files. Symlinks to regular files are supported; named pipes and devices are not. JPEGs must end with the `FF D9` marker. Glance rejects trailing data, including zero padding.
+File paths must resolve to regular files. Symlinks to regular files are supported; named pipes and devices are not.
+
+If a JPEG file doesn't end in `FF D9`, Glance follows the JPEG markers to find the end of the primary image. It skips trailing camera metadata or padding and rejects a missing end marker. `Metadata.encoded_len` still counts the whole file; only the returned image counts toward the output byte limit.
 
 ## Build and test
 
@@ -67,7 +69,7 @@ let crop = source.prepare(&Request {
 ```
 
 - `inspect(prefix, file_len)` returns owned metadata or `Inspection::NeedMore(total_prefix_length)`. Inspection does not decode pixels. Passthrough checks headers and container endings, not the compressed pixel stream; use `source.decode()` to validate pixel decoding.
-- `source.prepare(&request)` plans internally and borrows an upright, in-bounds PNG, JPEG or WebP unchanged when no crop is needed, even with `allow_lossy: false`. Otherwise it renders the requested region upright, using fractional area averaging without upscaling. Read the actual dimensions from `prepared.view` and the byte count from `prepared.bytes.len()`.
+- `source.prepare(&request)` plans internally and borrows the original image bytes of an upright, in-bounds PNG, JPEG or WebP when no crop is needed, even with `allow_lossy: false`. Otherwise it renders the requested region upright, using fractional area averaging without upscaling. Read the actual dimensions from `prepared.view` and the byte count from `prepared.bytes.len()`.
 - Glance tries fast then balanced PNG, preserving alpha and sample precision. With `allow_lossy: true`, it can then try decreasing JPEG qualities for opaque pixels. If nothing fits, it reduces the longest side to 75% and retries from the rendered pixels, down to 1 × 1. Without permission it stops after the initial PNG attempts. Failure returns `Error::Constraints`, never partial bytes.
 - `source.decode()` retains original samples for repeated `decoded.prepare(&request)` calls without retaining encoded bytes. To replay an existing result, keep it with a content version and check `prepared.view.compatible(saved_version, current_version, &request)`. A path alone isn't a version. A newly encoded JPEG or an extra downscale can only be reused with the same limits and lossy permission. Use `prepared.into_owned()` to detach it before dropping the source.
 - Inspection is bounded at 1 MiB, files at 128 MiB, inputs at 100 MP and 100,000 pixels per side, and rendered outputs at 32 MP. The input ceiling rises to 300 MP **only for 8-bit sequential JPEGs with every component in the first scan**. These and noninterlaced PNGs feed scanlines to the renderer. Full-frame fallbacks and retained pixels have separate 68 MP / 256 MiB raster limits. These are not process RSS limits.

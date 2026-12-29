@@ -100,6 +100,16 @@ test("only per-call permission enables JPEG fallback, not Pi's quality setting",
   assert.deepEqual((await read(file)).details, { code: "Constraints" });
 });
 
+test("Pi sends only the JPEG when a trailer puts the file over budget", async t => {
+  const { file, read, resize } = await workspace(t);
+  const jpeg = await readFile("test/fixtures/baseline.jpg");
+  await writeFile(file, Buffer.concat([jpeg, Buffer.alloc(8192)]));
+  const data = jpeg.toString("base64");
+  resize.maxBytes = data.length + 1;
+  const { content } = await read(file);
+  assert.deepEqual(content[0], { type: "image", mimeType: "image/jpeg", data });
+});
+
 test("Pi preserves an in-bounds WebP for a custom provider", async t => {
   const { read } = await workspace(t);
   const path = resolve("test/fixtures/grid.webp");

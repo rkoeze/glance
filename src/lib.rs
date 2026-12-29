@@ -115,7 +115,7 @@ struct Plan {
 }
 
 impl Metadata {
-    fn plan(&self, request: &Request, original_available: bool) -> Result<Plan> {
+    fn plan(&self, request: &Request, original_len: Option<usize>) -> Result<Plan> {
         let limits = &request.limits;
         let full = Rect::full(self.width, self.height);
         let rect = request.region.unwrap_or(full);
@@ -126,11 +126,10 @@ impl Metadata {
             ));
         }
         let (width, height) = rect.fit(limits);
-        let passthrough = original_available
+        let passthrough = original_len.is_some_and(|len| len <= limits.max_bytes)
             && rect == full
             && self.orientation == 1
-            && (width, height) == (self.width, self.height)
-            && self.encoded_len <= limits.max_bytes;
+            && (width, height) == (self.width, self.height);
         if !passthrough {
             // PNG needs 57 bytes for the signature, IHDR, IDAT and IEND before
             // counting any image data. Our JPEG headers are larger.
@@ -142,7 +141,7 @@ impl Metadata {
             if u64::from(width) * u64::from(height) > 32_000_000 {
                 return Err(Error::Resource("output raster exceeds 32 MP"));
             }
-            if original_available {
+            if original_len.is_some() {
                 self.check_decode_budget(false)?;
             }
         }
@@ -270,9 +269,10 @@ pub struct Source<'a> {
 }
 
 pub fn from_bytes(bytes: &[u8]) -> Result<Source<'_>> {
+    let (metadata, len) = inspect::complete(bytes)?;
     Ok(Source {
-        metadata: inspect::complete(bytes)?,
-        bytes: Cow::Borrowed(bytes),
+        metadata,
+        bytes: Cow::Borrowed(&bytes[..len]),
     })
 }
 
@@ -300,8 +300,10 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Source<'static>> {
     }
     let mut bytes = vec![0; len as usize];
     file.read_exact(&mut bytes)?;
+    let (metadata, len) = inspect::complete(&bytes)?;
+    bytes.truncate(len);
     Ok(Source {
-        metadata: inspect::complete(&bytes)?,
+        metadata,
         bytes: Cow::Owned(bytes),
     })
 }
@@ -312,7 +314,7 @@ impl Source<'_> {
     }
 
     pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'_>> {
-        let plan = self.metadata.plan(request, true)?;
+        let plan = self.metadata.plan(request, Some(self.bytes.len()))?;
         if plan.passthrough {
             return Ok(PreparedImage {
                 view: self
@@ -341,7 +343,7 @@ impl Decoded {
     }
 
     pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'static>> {
-        let plan = self.metadata.plan(request, false)?;
+        let plan = self.metadata.plan(request, None)?;
         let mut render = render::Renderer::new(&self.metadata, plan);
         for row in self.pixels.chunks_exact(self.metadata.stride()) {
             render.push(row);

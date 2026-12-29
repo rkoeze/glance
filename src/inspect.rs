@@ -1,6 +1,6 @@
 use crate::{Error, Format, Result};
 use serde::Serialize;
-use std::io::Cursor;
+use std::io::{BufRead, Cursor};
 use zune_jpeg::{
     ImageInfo, JpegDecoder,
     zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
@@ -28,6 +28,9 @@ pub struct Metadata {
     /// True when the codec can deliver final rows without buffering the frame.
     #[serde(skip)]
     pub(crate) scanline: bool,
+    /// First entropy-coded byte, after any embedded thumbnails and the first SOS.
+    #[serde(skip)]
+    pub(crate) jpeg_scan_start: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -61,20 +64,64 @@ pub fn inspect(prefix: &[u8], file_len: usize) -> Result<Inspection> {
     }
 }
 
-pub(crate) fn complete(bytes: &[u8]) -> Result<Metadata> {
+pub(crate) fn complete(bytes: &[u8]) -> Result<(Metadata, usize)> {
     let Inspection::Ready(meta) = inspect(bytes, bytes.len())? else {
         return Err(Error::Corrupt);
     };
-    check_end(meta.format, bytes)?;
-    Ok(meta)
+    let len = meta.image_len(bytes, || bytes)?;
+    Ok((meta, len))
 }
 
-// Catch truncated containers even on passthrough, without inflating image data.
-pub(crate) fn check_end(format: Format, bytes: &[u8]) -> Result<()> {
-    match format {
-        Format::Png if !bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") => Err(Error::Corrupt),
-        Format::Jpeg if !bytes.ends_with(b"\xff\xd9") => Err(Error::Corrupt),
-        _ => Ok(()),
+impl Metadata {
+    // Wasm normally needs only the tail. Ask for the full buffer only if the
+    // JPEG might have a trailer. encoded_len always describes the input file.
+    pub(crate) fn image_len<'a>(
+        &self,
+        tail: &[u8],
+        full: impl FnOnce() -> &'a [u8],
+    ) -> Result<usize> {
+        if self.format == Format::Png && !tail.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+            return Err(Error::Corrupt);
+        }
+        if let Some(start) = self.jpeg_scan_start
+            && !tail.ends_with(b"\xff\xd9")
+        {
+            return jpeg_image_len(full(), start);
+        }
+        Ok(self.encoded_len)
+    }
+}
+
+// Follow the primary image's markers without decoding pixels. Between scans,
+// skip length-delimited segments: their contents can contain FF D9 too.
+fn jpeg_image_len(bytes: &[u8], start: usize) -> Result<usize> {
+    let mut rest = bytes.get(start..).ok_or(Error::Corrupt)?;
+    let mut in_scan = true;
+    loop {
+        if in_scan {
+            rest.skip_until(0xff).map_err(|_| Error::Corrupt)?;
+        } else {
+            rest = rest.strip_prefix(&[0xff]).ok_or(Error::Corrupt)?;
+        }
+        while let Some(next) = rest.strip_prefix(&[0xff]) {
+            rest = next; // Fill bytes before a marker.
+        }
+        let (&marker, next) = rest.split_first().ok_or(Error::Corrupt)?;
+        rest = next;
+        match marker {
+            0xd9 => return Ok(bytes.len() - rest.len()),
+            0x00 | 0xd0..=0xd7 if in_scan => continue, // Stuffed FF or restart.
+            0x01 => continue,                          // Standalone TEM marker.
+            0xc4 | 0xcc | 0xda..=0xfe => (), // Tables, scan headers, APP segments, comments.
+            _ => return Err(Error::Corrupt),
+        }
+        let (size, _) = rest.split_first_chunk::<2>().ok_or(Error::Corrupt)?;
+        let len = usize::from(u16::from_be_bytes(*size));
+        if len < 2 {
+            return Err(Error::Corrupt);
+        }
+        rest = rest.get(len..).ok_or(Error::Corrupt)?;
+        in_scan = marker == 0xda; // Start of the next scan.
     }
 }
 
@@ -88,7 +135,7 @@ pub(crate) fn png_reader(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
 
 type JpegReader<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
 
-pub(crate) fn jpeg_reader(bytes: &[u8]) -> Result<(JpegReader<'_>, ImageInfo, bool)> {
+pub(crate) fn jpeg_reader(bytes: &[u8]) -> Result<(JpegReader<'_>, ImageInfo, bool, usize)> {
     let options = DecoderOptions::default()
         .set_max_width(65535)
         .set_max_height(65535)
@@ -110,7 +157,7 @@ pub(crate) fn jpeg_reader(bytes: &[u8]) -> Result<(JpegReader<'_>, ImageInfo, bo
             .checked_sub(usize::from(len) + 2)
             .and_then(|start| bytes.get(start..end))
             .is_some_and(|sos| sos.starts_with(&[0xff, 0xda, 0, len, info.components]));
-    Ok((decoder, info, scanline))
+    Ok((decoder, info, scanline, end))
 }
 
 fn header(bytes: &[u8], file_len: usize) -> Result<Metadata> {
@@ -131,6 +178,7 @@ fn header(bytes: &[u8], file_len: usize) -> Result<Metadata> {
         interlaced: None,
         progressive: None,
         scanline: false,
+        jpeg_scan_start: None,
     };
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         if bytes.len() < 33 || file_len < 57 {
@@ -160,7 +208,8 @@ fn header(bytes: &[u8], file_len: usize) -> Result<Metadata> {
         meta.scanline = !info.interlaced;
         meta.orientation = orientation(info.exif_metadata.as_deref())?;
     } else if bytes.starts_with(b"\xff\xd8") {
-        let (decoder, info, scanline) = jpeg_reader(bytes)?;
+        let (decoder, info, scanline, start) = jpeg_reader(bytes)?;
+        meta.jpeg_scan_start = Some(start);
         meta.scanline = scanline;
         meta.format = Format::Jpeg;
         meta.stored_width = info.width.into();
