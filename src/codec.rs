@@ -1,5 +1,5 @@
 use crate::{
-    Decoded, Error, Format, Metadata, Plan, PreparedImage, Request, Result, inspect,
+    Decoded, Error, Format, Limits, Metadata, Plan, PreparedImage, Result, inspect,
     render::Renderer,
 };
 use std::io::{self, Cursor, Write};
@@ -9,11 +9,11 @@ pub(crate) fn prepare(
     meta: &Metadata,
     bytes: &[u8],
     plan: Plan,
-    request: &Request,
+    limits: Limits,
 ) -> Result<PreparedImage<'static>> {
     let mut render = Renderer::new(meta, plan);
     rows(meta, bytes, |row| render.push(row))?;
-    encode(meta, render.finish(), plan, request)
+    encode(meta, render.finish(), plan, limits)
 }
 
 pub(crate) fn decode(meta: &Metadata, bytes: &[u8]) -> Result<Decoded> {
@@ -219,9 +219,8 @@ pub(crate) fn encode(
     meta: &Metadata,
     mut pixels: Vec<u8>,
     initial: Plan,
-    request: &Request,
+    limits: Limits,
 ) -> Result<PreparedImage<'static>> {
-    let limits = request.limits;
     let mut plan = initial;
     let mut out = Output {
         bytes: Vec::new(),
@@ -235,9 +234,6 @@ pub(crate) fn encode(
         {
             break Format::Png;
         }
-        if !request.allow_lossy {
-            return Err(Error::Constraints("lossless image exceeds the byte budget"));
-        }
         if jpeg(&mut out, meta, plan, &pixels) {
             break Format::Jpeg;
         }
@@ -248,7 +244,7 @@ pub(crate) fn encode(
         if edge == 0 {
             return Err(Error::Constraints("no encoding fits the byte budget"));
         }
-        let (width, height) = plan.source_rect.fit(&crate::Limits {
+        let (width, height) = plan.source_rect.fit(&Limits {
             max_width: edge,
             max_height: edge,
             ..limits

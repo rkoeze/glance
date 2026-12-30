@@ -96,14 +96,6 @@ pub struct Limits {
 pub struct Request {
     pub region: Option<Rect>,
     pub limits: Limits,
-    /// Permit JPEG encoding and further downsampling to meet the byte budget.
-    #[serde(default, deserialize_with = "optional_bool")]
-    pub allow_lossy: bool,
-}
-
-// JS callers can pass an explicit `undefined` instead of omitting the field.
-fn optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
-    Ok(Option::<bool>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Copy)]
@@ -196,7 +188,7 @@ pub struct View {
     pub source_rect: Rect,
     #[serde(skip)]
     binary_len: usize,
-    // Only an opt-in fallback may have sacrificed detail to meet this budget.
+    // A different budget may allow a higher quality or larger image.
     #[serde(skip)]
     fallback_limits: Option<Limits>,
 }
@@ -235,7 +227,7 @@ impl View {
             && self.source_rect == rect
             && self.binary_len <= request.limits.max_bytes
             && match self.fallback_limits {
-                Some(limits) => request.allow_lossy && request.limits == limits,
+                Some(limits) => request.limits == limits,
                 None => (self.width, self.height) == rect.fit(&request.limits),
             }
     }
@@ -323,7 +315,7 @@ impl Source<'_> {
                 bytes: Cow::Borrowed(&self.bytes),
             });
         }
-        codec::prepare(&self.metadata, &self.bytes, plan, request)
+        codec::prepare(&self.metadata, &self.bytes, plan, request.limits)
     }
 
     pub fn decode(&self) -> Result<Decoded> {
@@ -348,6 +340,6 @@ impl Decoded {
         for row in self.pixels.chunks_exact(self.metadata.stride()) {
             render.push(row);
         }
-        codec::encode(&self.metadata, render.finish(), plan, request)
+        codec::encode(&self.metadata, render.finish(), plan, request.limits)
     }
 }

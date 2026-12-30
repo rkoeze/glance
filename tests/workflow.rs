@@ -10,7 +10,6 @@ fn image_request(w: u32, h: u32) -> Request {
             max_height: h,
             max_bytes: 3_538_944,
         },
-        allow_lossy: false,
     }
 }
 
@@ -217,7 +216,7 @@ fn zoom_and_reuse() {
 }
 
 #[test]
-fn fractional_area_depth_transparency_and_lossy_policy() {
+fn fractional_area_depth_transparency_and_format_selection() {
     let alpha = open("test/fixtures/alpha.png").unwrap();
     let mut req = image_request(2, 1);
     assert_eq!(
@@ -229,9 +228,6 @@ fn fractional_area_depth_transparency_and_lossy_policy() {
     let interlaced = open("test/fixtures/interlaced.png").unwrap();
     assert_eq!(interlaced.metadata().interlaced, Some(true));
     assert_eq!(pixels(&interlaced.prepare(&req).unwrap().bytes), [7, 9]);
-    req.allow_lossy = true;
-    assert_eq!(gray.prepare(&req).unwrap().view.format, Format::Png);
-    assert_eq!(alpha.prepare(&req).unwrap().view.format, Format::Png);
     let webp = open("test/fixtures/grid.webp").unwrap();
     req = image_request(5, 3);
     let image = webp.prepare(&req).unwrap();
@@ -241,7 +237,7 @@ fn fractional_area_depth_transparency_and_lossy_policy() {
 }
 
 #[test]
-fn lossy_retries_require_permission_and_preserve_the_source_mapping() {
+fn tight_budgets_trigger_automatic_jpeg_retries_then_downscaling() {
     let mut input = Vec::new();
     let mut encoder = png::Encoder::new(&mut input, 64, 64);
     encoder.set_color(png::ColorType::Rgb);
@@ -257,10 +253,6 @@ fn lossy_retries_require_permission_and_preserve_the_source_mapping() {
     let mut req: Request =
         serde_json::from_str(r#"{"limits":{"maxWidth":63,"maxHeight":64,"maxBytes":3000}}"#)
             .unwrap();
-    assert!(!req.allow_lossy);
-    assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
-
-    req.allow_lossy = true;
     let first = source.prepare(&req).unwrap();
     assert_eq!(first.view.format, Format::Jpeg);
     assert_eq!((first.view.width, first.view.height), (63, 63));
@@ -270,10 +262,9 @@ fn lossy_retries_require_permission_and_preserve_the_source_mapping() {
     assert_eq!((retry.view.width, retry.view.height), (63, 63));
     assert!(retry.bytes.len() <= req.limits.max_bytes);
     assert!(retry.view.compatible("v1", "v1", &req));
-    req.allow_lossy = false;
+    req.limits.max_bytes = 3000;
     assert!(!retry.view.compatible("v1", "v1", &req));
 
-    req.allow_lossy = true;
     req.limits.max_bytes = 1000;
     let small = source.prepare(&req).unwrap();
     assert!(small.bytes.len() <= req.limits.max_bytes);
@@ -296,7 +287,6 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
     let source = open("test/fixtures/exif-6.png").unwrap();
     let direct = source.prepare(&image_request(2, 3)).unwrap();
     let mut req = image_request(3, 5);
-    req.allow_lossy = true;
     req.limits.max_bytes = 103; // Balanced PNG fits at 2 × 3, not at 3 × 5.
     let smaller = source.prepare(&req).unwrap();
     assert_eq!((smaller.view.width, smaller.view.height), (2, 3));
@@ -315,7 +305,6 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
     let crop = source
         .prepare(&Request {
             region: Some(region),
-            allow_lossy: false,
             ..req
         })
         .unwrap();

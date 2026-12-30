@@ -27,7 +27,6 @@ Run `npm run build` after changing Rust. The generated package is not checked in
 ```json
 {"path":"screen.png"}
 {"path":"screen.png","region":{"x":1200,"y":300,"width":720,"height":480}}
-{"path":"map.jpg","allowLossy":true}
 ```
 
 With just `path`, you get the whole image. Glance may scale it down to fit the model's limits, but it won't crop it.
@@ -36,15 +35,15 @@ Use `region` to read a rectangle from the full-size image after any automatic ro
 
 For example, if the first call returns a 3840 × 2160 image at 1280 × 720, each dimension is one third of the original. A 240 × 160 rectangle at (400, 100) on that smaller copy corresponds to 720 × 480 at (1200, 300) in the file, as in the second call above.
 
-By default, Glance can resize to fit the dimension limits but won't introduce JPEG artifacts or reduce dimensions further to fit the byte budget. If the result is too large, request a smaller region or retry with `allowLossy: true`. This permits JPEG compression and, if needed, further downscaling for this call only. It never forces JPEG.
+Glance automatically chooses the encoding and size to fit the model's limits. If a detail is hard to see, request a smaller region. Each crop uses the original image and gets the full byte and dimension budget, even if the overview was compressed.
 
 The tool returns the image and a note with the original and returned dimensions. Structured diagnostics are in `details`. Errors contain no image. Every call reopens the file, including crops.
 
-The extension reads the active model's width, height and byte limits from `inputLimits.images.resize` on each call. By default, images must fit within 2000 × 2000 pixels and stay strictly below 4.5 MiB of padded Base64 (at most 3,538,941 binary bytes). Pi may re-encode images at the exact Base64 limit. Pi's JPEG quality setting does not grant permission for lossy encoding.
+The extension reads the active model's width, height and byte limits from `inputLimits.images.resize` on each call. By default, images must fit within 2000 × 2000 pixels and stay strictly below 4.5 MiB of padded Base64 (at most 3,538,941 binary bytes). Pi may re-encode images at the exact Base64 limit.
 
 ## Native library
 
-Allow a smaller or compressed overview, then read a detail from the original without new lossy compression:
+Prepare an overview, then read a detail from the original with the same limits:
 
 ```rust
 use glance::{Limits, Rect, Request};
@@ -55,25 +54,20 @@ let request = Request {
     limits: Limits {
         max_width: 1280, max_height: 720, max_bytes: 3_538_941, // inclusive binary byte limit
     },
-    allow_lossy: true,
 };
 let overview = source.prepare(&request)?;
 
 // Map a selection in the returned overview back to original pixels.
 let region = overview.view.to_original_region(Rect { x: 400, y: 100, width: 240, height: 160 })?;
-let crop = source.prepare(&Request {
-    region: Some(region),
-    allow_lossy: false,
-    ..request
-})?;
+let crop = source.prepare(&Request { region: Some(region), ..request })?;
 ```
 
 - `inspect(prefix, file_len)` returns owned metadata or `Inspection::NeedMore(total_prefix_length)`. Inspection does not decode pixels. Passthrough checks headers and container endings, not the compressed pixel stream; use `source.decode()` to validate pixel decoding.
-- `source.prepare(&request)` plans internally and borrows the original image bytes of an upright, in-bounds PNG, JPEG or WebP when no crop is needed, even with `allow_lossy: false`. Otherwise it renders the requested region upright, using fractional area averaging without upscaling. Read the actual dimensions from `prepared.view` and the byte count from `prepared.bytes.len()`.
-- Glance tries fast then balanced PNG, preserving alpha and sample precision. With `allow_lossy: true`, it can then try decreasing JPEG qualities for opaque pixels. If nothing fits, it reduces the longest side to 75% and retries from the rendered pixels, down to 1 × 1. Without permission it stops after the initial PNG attempts. Failure returns `Error::Constraints`, never partial bytes.
-- `source.decode()` retains original samples for repeated `decoded.prepare(&request)` calls without retaining encoded bytes. To replay an existing result, keep it with a content version and check `prepared.view.compatible(saved_version, current_version, &request)`. A path alone isn't a version. A newly encoded JPEG or an extra downscale can only be reused with the same limits and lossy permission. Use `prepared.into_owned()` to detach it before dropping the source.
+- `source.prepare(&request)` plans internally and borrows the original image bytes of an upright, in-bounds PNG, JPEG or WebP when no crop is needed. Otherwise it renders the requested region upright, using fractional area averaging without upscaling. Read the actual dimensions from `prepared.view` and the byte count from `prepared.bytes.len()`.
+- When encoding is needed, Glance tries fast then balanced PNG, preserving alpha and sample precision. If neither fits, it tries decreasing JPEG qualities for opaque pixels only. If needed, it reduces the longest side to 75% and retries from the rendered pixels, down to 1 × 1. If no encoding fits, it returns `Error::Constraints`, never partial bytes.
+- `source.decode()` retains original samples for repeated `decoded.prepare(&request)` calls without retaining encoded bytes. To replay an existing result, keep it with a content version and check `prepared.view.compatible(saved_version, current_version, &request)`. A path alone isn't a version. A newly encoded JPEG or an extra downscale can only be reused with the same limits. Use `prepared.into_owned()` to detach it before dropping the source.
 - Inspection is bounded at 1 MiB, files at 128 MiB, inputs at 100 MP and 100,000 pixels per side, and rendered outputs at 32 MP. The input ceiling rises to 300 MP **only for 8-bit sequential JPEGs with every component in the first scan**. These and noninterlaced PNGs feed scanlines to the renderer. Full-frame fallbacks and retained pixels have separate 68 MP / 256 MiB raster limits. These are not process RSS limits.
 
 For Node, `extensions/pi-glance/bindings.ts` exposes `inspectFile(path)`, `fromBytes(bytes)` and synchronous `withSource(path, request, use)`. `fromBytes` returns an owned source; `withSource` lends one only for the callback. Use `source.metadata().encodedLen` for the input byte count and `prepared.bytes.byteLength` for the output. Pass immutable input buffers, use camelCase request fields, and call `.free()` on owned sources, decoded images and prepared views. The Pi worker transfers the host buffer back to the extension; Base64 is produced only at the tool boundary.
 
-See the sibling `pi_benchmarks/docs/glance-v1.md` for the standalone 60-image benchmark and the separate 295 MP New York map release check. To try that map in Pi, use `allowLossy: true` for the overview and omit it for the crop. Reading the whole map via `source.decode()` remains over the retained-pixel limit; use `source.prepare()` for both views.
+See the sibling `pi_benchmarks/docs/glance-v1.md` for the standalone 60-image benchmark and the separate 295 MP New York map release check. Reading the whole map via `source.decode()` remains over the retained-pixel limit; use `source.prepare()` for both views.

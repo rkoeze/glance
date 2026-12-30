@@ -5,12 +5,12 @@ import { Type } from "typebox";
 import type { Region, Request, View } from "./bindings.ts";
 import { prepareImage } from "./processor.ts";
 
-function resolveRequest(model: ExtensionToolContext["model"], region?: Region, allowLossy = false): Request {
+function resolveRequest(model: ExtensionToolContext["model"], region?: Region): Request {
   if (model?.input && !model.input.includes("image")) throw new Error("Active model does not accept images");
   const { maxWidth, maxHeight, maxBytes: base64Limit } = imageLimits(model);
   // Pi re-encodes at equality. Each group of 4 Base64 characters holds up to 3 bytes.
   const maxBytes = 3 * Math.max(0, Math.ceil(base64Limit / 4) - 1);
-  return { region, limits: { maxWidth, maxHeight, maxBytes }, allowLossy };
+  return { region, limits: { maxWidth, maxHeight, maxBytes } };
 }
 
 const parameters = Type.Object({
@@ -19,9 +19,6 @@ const parameters = Type.Object({
     x: Type.Integer({ minimum: 0 }), y: Type.Integer({ minimum: 0 }),
     width: Type.Integer({ minimum: 1 }), height: Type.Integer({ minimum: 1 }),
   }, { additionalProperties: false })),
-  allowLossy: Type.Optional(Type.Boolean({
-    description: "Allow lossy compression or further downscaling to fit the byte limit. Defaults to false.",
-  })),
 }, { additionalProperties: false });
 
 const readImage = defineTool<typeof parameters, View | { code: string }>({
@@ -32,11 +29,11 @@ const readImage = defineTool<typeof parameters, View | { code: string }>({
     "To crop, specify a region in pixels from the original image's top-left corner.",
   parameters,
 
-  async execute(_id, { path, region, allowLossy }, signal, _onUpdate, ctx) {
+  async execute(_id, { path, region }, signal, _onUpdate, ctx) {
     signal?.throwIfAborted();
     try {
       const file = resolve(ctx.cwd, path.replace(/^@/, ""));
-      const request = resolveRequest(ctx.model, region, allowLossy);
+      const request = resolveRequest(ctx.model, region);
       const { bytes, view } = await prepareImage(file, request, signal);
       signal?.throwIfAborted();
       const rect = view.sourceRect;

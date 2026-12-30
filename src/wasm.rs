@@ -37,7 +37,7 @@ fn request(value: JsValue, meta: &Metadata) -> JsResult<Request> {
         }
         .into())
     } else {
-        Err(Error::Constraints("invalid limits or allowLossy flag").into())
+        Err(Error::Constraints("invalid limits").into())
     }
 }
 
@@ -126,7 +126,7 @@ impl Header {
             });
         }
         let input = copied.unwrap_or_else(|| copy_input(&bytes));
-        Ok(codec::prepare(meta, &input, plan, &request)?.into())
+        Ok(codec::prepare(meta, &input, plan, request.limits)?.into())
     }
 
     pub fn decode(&self, bytes: Uint8Array) -> JsResult<Decoded> {

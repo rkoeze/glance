@@ -6,7 +6,6 @@ export type Format = "png" | "jpeg" | "webp";
 export interface Request {
   region?: Region;
   limits: { maxWidth: number; maxHeight: number; maxBytes: number };
-  allowLossy?: boolean;
 }
 export interface View {
   format: Format;

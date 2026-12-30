@@ -12,8 +12,7 @@ port.on("message", ({ path, request }: { path: string; request: Request }) => {
       } catch (error) {
         if (error instanceof Error && error.name === "Constraints") {
           const { width, height } = source.metadata();
-          const retry = request.allowLossy ? "Try a smaller region." : "Retry with allowLossy: true or a smaller region.";
-          error.message = `Original ${width} × ${height}. ${error.message}. ${retry}`;
+          error.message = `Original ${width} × ${height}. ${error.message}. Try a smaller region.`;
         }
         throw error;
       } finally {

@@ -13,7 +13,6 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
             max_height: metadata.height,
             max_bytes: metadata.encoded_len,
         },
-        allow_lossy: false,
     };
     let original = source.prepare(&request).unwrap();
     assert_eq!(counts().decodes, start.decodes);

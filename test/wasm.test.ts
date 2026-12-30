@@ -49,7 +49,7 @@ test("JPEG passthrough borrows only the primary image, not the file trailer", ()
   const bytes = fixture("baseline.jpg");
   const request = requestFor();
   const source = fromBytes(bytes);
-  const image = source.prepare({ ...request, allowLossy: undefined });
+  const image = source.prepare(request);
   assert.equal(image.bytes, bytes);
   assert.ok(image.compatible("a", "a", request));
   image.free();
@@ -102,7 +102,7 @@ test("the streaming JPEG limit does not lift the retained or buffered decode lim
   const source = fromBytes(baseline);
   const header = inspect(baseline, baseline.length);
   header.validate(requestFor(2000, 2000));
-  assert.throws(() => header.validate({ ...requestFor(), allowLossy: "false" }), { name: "Constraints" });
+  assert.throws(() => header.validate({ limits: {} }), { name: "Constraints" });
   assert.throws(() => header.validate(requestFor(10000, 10000)), { name: "Resource" });
   header.free();
   assert.throws(() => source.decode(), { name: "Resource" });
@@ -151,14 +151,14 @@ test("shared still codecs, EXIF crops, release and retained metadata", () => {
   }
 });
 
-test("lossy permission still prefers PNG and preserves transparency", () => {
+test("preparation prefers PNG and preserves transparency", () => {
   const alpha = fromBytes(fixture("alpha.png"));
   const result = alpha.prepare(requestFor(2, 1));
   assert.deepEqual([...PNG.sync.read(Buffer.from(result.bytes)).data], [0, 0, 255, 85, 0, 170, 85, 255]);
   result.free();
   const interlaced = fromBytes(fixture("interlaced.png"));
   assert.equal(interlaced.metadata().interlaced, true);
-  const encoded = interlaced.prepare({ ...requestFor(2, 1), allowLossy: true });
+  const encoded = interlaced.prepare(requestFor(2, 1));
   assert.equal(encoded.info().format, "png");
   assert.ok(encoded.compatible("same", "same", requestFor(2, 1)));
   encoded.free();
@@ -166,7 +166,7 @@ test("lossy permission still prefers PNG and preserves transparency", () => {
   alpha.free();
 });
 
-test("a byte-limited crop only loses detail with explicit permission", () => {
+test("byte-limited crops automatically use JPEG or downscale to preserve alpha", () => {
   const input = new PNG({ width: 80, height: 80 });
   for (let i = 0; i < input.data.length; i += 4) {
     const x = (i / 4) % input.width;
@@ -179,13 +179,11 @@ test("a byte-limited crop only loses detail with explicit permission", () => {
   for (const opaque of [false, true]) {
     if (opaque) for (let i = 3; i < input.data.length; i += 4) input.data[i] = 255;
     const source = fromBytes(PNG.sync.write(input));
-    assert.throws(() => source.prepare(request), { name: "Constraints" });
-    const permitted = { ...request, allowLossy: true };
-    const image = source.prepare(permitted);
+    const image = source.prepare(request);
     const { format, width, height } = image.info();
     assert.ok(image.bytes.byteLength <= request.limits.maxBytes);
-    assert.ok(image.compatible("a", "a", permitted));
-    assert.ok(!image.compatible("a", "a", request));
+    assert.ok(image.compatible("a", "a", request));
+    assert.ok(!image.compatible("a", "a", { ...requestFor(), region }));
     assert.deepEqual(image.toOriginalRegion({ x: 0, y: 0, width, height }), region);
     if (opaque) {
       assert.equal(format, "jpeg");
