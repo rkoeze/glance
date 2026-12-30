@@ -227,14 +227,18 @@ pub(crate) fn encode(
         limit: limits.max_bytes.min(crate::MAX_FILE_BYTES),
         over_limit: false,
     };
+    let jpeg_first = meta.format == Format::Jpeg;
     let format = loop {
+        if jpeg_first && jpeg(&mut out, meta, plan, &pixels) {
+            break Format::Jpeg;
+        }
         if [png::Compression::Fast, png::Compression::Balanced]
             .into_iter()
             .any(|compression| out.attempt(|out| png(out, meta, plan, &pixels, compression)))
         {
             break Format::Png;
         }
-        if jpeg(&mut out, meta, plan, &pixels) {
+        if !jpeg_first && jpeg(&mut out, meta, plan, &pixels) {
             break Format::Jpeg;
         }
 

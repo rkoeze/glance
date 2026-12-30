@@ -1,5 +1,5 @@
 #![cfg(feature = "metrics")]
-use glance::{Limits, Rect, Request, metrics::counts, open};
+use glance::{Format, Limits, Rect, Request, metrics::counts, open};
 
 #[test]
 fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
@@ -41,4 +41,23 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
     assert_eq!(counts().decodes - start.decodes, 1);
     assert_eq!(counts().source_rasters - start.source_rasters, 1);
     assert_eq!(counts().encode_attempts - start.encode_attempts, 3);
+
+    let jpeg = open("test/fixtures/baseline.jpg").unwrap();
+    request.region = Some(Rect {
+        x: 1,
+        y: 0,
+        width: 3,
+        height: 2,
+    });
+    let before = counts();
+    assert_eq!(jpeg.prepare(&request).unwrap().view.format, Format::Jpeg);
+    assert_eq!(counts().encode_attempts - before.encode_attempts, 1);
+
+    // All four JPEG qualities exceed this budget. PNG fits without shrinking.
+    request.limits.max_bytes = 256;
+    let before = counts();
+    let crop = jpeg.prepare(&request).unwrap();
+    assert_eq!(crop.view.format, Format::Png);
+    assert_eq!((crop.view.width, crop.view.height), (3, 2));
+    assert_eq!(counts().encode_attempts - before.encode_attempts, 5);
 }

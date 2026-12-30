@@ -70,7 +70,7 @@ test("JPEG passthrough borrows only the primary image, not the file trailer", ()
     const decoded = source.decode();
     const retained = decoded.prepare(requestFor(2, 2));
     const direct = source.prepare(requestFor(2, 2));
-    assert.equal(direct.info().format, "png");
+    assert.equal(direct.info().format, "jpeg");
     assert.deepEqual(retained.bytes, direct.bytes);
     direct.free();
     retained.free();
@@ -129,18 +129,21 @@ test("the streaming JPEG limit does not lift the retained or buffered decode lim
 });
 
 test("shared still codecs, EXIF crops, release and retained metadata", () => {
+  // Force lossless PNG even for the tiny JPEG fixtures to compare exact pixels.
+  const request = requestFor();
+  request.limits.maxBytes = 256;
   for (const { file, width, height, orientation, red } of JSON.parse(fixture("cases.json").toString())) {
     const source = fromBytes(fixture(file));
     const meta = source.metadata();
     assert.deepEqual([meta.width, meta.height, meta.orientation], [width, height, orientation]);
     const decoded = source.decode();
-    const full = decoded.prepare(requestFor());
+    const full = decoded.prepare(request);
     const original = PNG.sync.read(Buffer.from(full.bytes));
     if (red) assert.deepEqual([...original.data.filter((_, i) => i % 4 === 0)], red);
     full.free();
     source.free();
     for (const x of [0, 1, 2]) {
-      const crop = decoded.prepare({ ...requestFor(), region: { x, y: 1, width: 1, height: 2 } });
+      const crop = decoded.prepare({ ...request, region: { x, y: 1, width: 1, height: 2 } });
       const expected = new PNG({ width: 1, height: 2 });
       PNG.bitblt(original, expected, x, 1, 1, 2, 0, 0);
       assert.deepEqual(PNG.sync.read(Buffer.from(crop.bytes)).data, expected.data);
@@ -151,7 +154,7 @@ test("shared still codecs, EXIF crops, release and retained metadata", () => {
   }
 });
 
-test("preparation prefers PNG and preserves transparency", () => {
+test("PNG inputs prefer PNG and preserve transparency", () => {
   const alpha = fromBytes(fixture("alpha.png"));
   const result = alpha.prepare(requestFor(2, 1));
   assert.deepEqual([...PNG.sync.read(Buffer.from(result.bytes)).data], [0, 0, 255, 85, 0, 170, 85, 255]);

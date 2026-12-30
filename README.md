@@ -35,7 +35,7 @@ Use `region` to read a rectangle from the full-size image after any automatic ro
 
 For example, if the first call returns a 3840 × 2160 image at 1280 × 720, each dimension is one third of the original. A 240 × 160 rectangle at (400, 100) on that smaller copy corresponds to 720 × 480 at (1200, 300) in the file, as in the second call above.
 
-Glance automatically chooses the encoding and size to fit the model's limits. If a detail is hard to see, request a smaller region. Each crop uses the original image and gets the full byte and dimension budget, even if the overview was compressed.
+Glance automatically chooses the encoding and size to fit the model's limits. If a detail is hard to see, request a smaller region. Each crop uses the original image and gets the full byte and dimension budget, even if the overview was compressed. A crop from a JPEG may itself be JPEG-compressed, even at original resolution.
 
 The tool returns the image and a note with the original and returned dimensions. Structured diagnostics are in `details`. Errors contain no image. Every call reopens the file, including crops.
 
@@ -64,7 +64,7 @@ let crop = source.prepare(&Request { region: Some(region), ..request })?;
 
 - `inspect(prefix, file_len)` returns owned metadata or `Inspection::NeedMore(total_prefix_length)`. Inspection does not decode pixels. Passthrough checks headers and container endings, not the compressed pixel stream; use `source.decode()` to validate pixel decoding.
 - `source.prepare(&request)` plans internally and borrows the original image bytes of an upright, in-bounds PNG, JPEG or WebP when no crop is needed. Otherwise it renders the requested region upright, using fractional area averaging without upscaling. Read the actual dimensions from `prepared.view` and the byte count from `prepared.bytes.len()`.
-- When encoding is needed, Glance tries fast then balanced PNG, preserving alpha and sample precision. If neither fits, it tries decreasing JPEG qualities for opaque pixels only. If needed, it reduces the longest side to 75% and retries from the rendered pixels, down to 1 × 1. If no encoding fits, it returns `Error::Constraints`, never partial bytes.
+- When re-encoding a JPEG, Glance tries JPEG qualities 80, 70, 55 and 40 before fast and balanced PNG. PNG and WebP inputs use the reverse format order, and nonopaque pixels never go through JPEG. If nothing fits, Glance reduces the longest side to 75% and repeats the same order down to 1 × 1. If no encoding fits, it returns `Error::Constraints`, never partial bytes.
 - `source.decode()` retains original samples for repeated `decoded.prepare(&request)` calls without retaining encoded bytes. To replay an existing result, keep it with a content version and check `prepared.view.compatible(saved_version, current_version, &request)`. A path alone isn't a version. A newly encoded JPEG or an extra downscale can only be reused with the same limits. Use `prepared.into_owned()` to detach it before dropping the source.
 - Inspection is bounded at 1 MiB, files at 128 MiB, inputs at 100 MP and 100,000 pixels per side, and rendered outputs at 32 MP. The input ceiling rises to 300 MP **only for 8-bit sequential JPEGs with every component in the first scan**. These and noninterlaced PNGs feed scanlines to the renderer. Full-frame fallbacks and retained pixels have separate 68 MP / 256 MiB raster limits. These are not process RSS limits.
 

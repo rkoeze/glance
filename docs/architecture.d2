@@ -46,7 +46,7 @@ worker: |md
 | {shape: rectangle}
 tool <-> worker: "extensions/pi-glance/processor.ts\nQueue: prepareImage(path, request, signal?)\nAsync postMessage: { path, request }\nReply: { bytes, view } or { error }" {style.stroke-dash: 4}
 
-# src/lib.rs:272,282,294; extensions/pi-glance/internal.ts:62,95; tests/workflow.rs:168
+# src/lib.rs:272,282,294; extensions/pi-glance/internal.ts:62,95; tests/workflow.rs:170
 file: |md
   **Local image**\
   Regular file · PNG, JPEG or WebP
@@ -78,10 +78,10 @@ core: "" {
   | {shape: rectangle}
   plan -> pass: "Image fits without re-encoding"
 
-  # src/codec.rs:8,177,218,230,243; src/render.rs:54,84,131,232
+  # src/codec.rs:8,177,218,230,247; src/render.rs:54,84,131,232
   pixels: |md
     **Render and encode**\
-    Try PNG first. If needed, try JPEG or downscale.
+    JPEG first for JPEGs, PNG first otherwise. Downscale if needed.
 
     `src/codec.rs` · `codec::prepare` and `codec::encode`\
     `src/render.rs` · `Renderer::push` and `Renderer::shrink`

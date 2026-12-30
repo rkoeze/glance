@@ -134,6 +134,8 @@ fn still_formats_upright_crops_and_retained_pixels() {
         );
         let decoded = src.decode().unwrap();
         let mut req = image_request(20, 20);
+        // Only PNG fits these tiny fixtures in 256 bytes, so we can compare exact samples.
+        req.limits.max_bytes = 256;
         let all = pixels(&decoded.prepare(&req).unwrap().bytes);
         if let Some(red) = &case.red {
             assert_eq!(all.iter().step_by(3).copied().collect::<Vec<_>>(), *red);
@@ -337,7 +339,9 @@ fn jpeg_trailers_do_not_count_toward_the_output_budget() {
         let mut tighter = req.clone();
         tighter.limits.max_bytes -= 1;
         assert!(!image.view.compatible("v1", "v1", &tighter));
-        assert_eq!(source.prepare(&tighter).unwrap().view.format, Format::Png);
+        let reencoded = source.prepare(&tighter).unwrap();
+        assert_eq!(reencoded.view.format, Format::Jpeg);
+        assert!(reencoded.bytes.len() <= tighter.limits.max_bytes);
     }
 }
 
@@ -349,6 +353,7 @@ fn jpeg_trailers_preserve_progressive_scans() {
     let req = image_request(2, 2);
     let original = from_bytes(jpeg).unwrap();
     let expected = original.prepare(&req).unwrap();
+    assert_eq!(expected.view.format, Format::Jpeg);
     assert_eq!(source.prepare(&req).unwrap().bytes, expected.bytes);
     let decoded = source.decode().unwrap();
     assert_eq!(decoded.metadata().encoded_len, file.len());
