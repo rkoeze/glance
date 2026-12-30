@@ -239,6 +239,138 @@ fn fractional_area_depth_transparency_and_format_selection() {
 }
 
 #[test]
+fn jpeg_overviews_use_reduced_idct_but_crops_use_the_original() {
+    use zune_jpeg::{JpegDecoder, JpegScale::*, zune_core::bytestream::ZCursor};
+
+    let rgb: Vec<u8> = (0..32 * 16 * 3).map(|i| (i * 37 + i / 7) as u8).collect();
+    for progressive in [false, true] {
+        let mut jpeg = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 90);
+        encoder.set_progressive(progressive);
+        encoder
+            .encode(&rgb, 32, 16, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let source = from_bytes(&jpeg).unwrap();
+        let original = source.decode().unwrap();
+
+        for (n, scale) in [(1, Eighth), (2, Quarter), (3, ThreeEighths), (4, Half)] {
+            let mut req = image_request(n * 4, n * 2);
+            req.limits.max_bytes = 580; // Inspect the rendered samples via PNG.
+            let overview = source.prepare(&req).unwrap();
+            let mut decoder = JpegDecoder::new(ZCursor::new(&jpeg));
+            let mut expected = vec![0; (n * 4 * n * 2 * 3) as usize];
+            decoder.decode_scaled_into(scale, &mut expected).unwrap();
+            assert_eq!(pixels(&overview.bytes), expected);
+            assert_eq!(
+                (overview.view.source_width, overview.view.source_height),
+                (32, 16)
+            );
+            assert_eq!((overview.view.width, overview.view.height), (n * 4, n * 2));
+
+            let region = overview
+                .view
+                .to_original_region(Rect {
+                    x: n,
+                    y: n,
+                    width: 2 * n,
+                    height: n,
+                })
+                .unwrap();
+            assert_eq!(
+                region,
+                Rect {
+                    x: 8,
+                    y: 8,
+                    width: 16,
+                    height: 8
+                }
+            );
+            req.region = Some(region);
+            let crop = source.prepare(&req).unwrap();
+            assert_eq!(crop.bytes, original.prepare(&req).unwrap().bytes);
+        }
+    }
+}
+
+#[test]
+fn reduced_jpeg_weights_partial_edge_blocks_before_rotation() {
+    use zune_jpeg::{JpegDecoder, JpegScale, zune_core::bytestream::ZCursor};
+    let rgb: Vec<u8> = (0..17 * 9)
+        .flat_map(|i| [(i % 17 * 15) as u8, (i / 17 * 30) as u8, 0])
+        .collect();
+    let mut jpeg = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, 95);
+    // EXIF 6 rotates the 17 × 9 source clockwise to 9 × 17.
+    encoder
+        .add_app_segment(
+            1,
+            b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+    encoder
+        .encode(&rgb, 17, 9, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+
+    // At 1/8, the three columns cover 8, 8 and 1 original pixels, the rows 8 and 1.
+    // Each output pixel spans 8.5 columns. Double the horizontal weights to keep integers.
+    let mut samples = [0u8; 3 * 2 * 3];
+    JpegDecoder::new(ZCursor::new(&jpeg))
+        .decode_scaled_into(JpegScale::Eighth, &mut samples)
+        .unwrap();
+    let mut expected = Vec::new();
+    for weights in [[16, 1, 0], [0, 15, 2]] {
+        for c in 0..3 {
+            let mut sum = 0;
+            for (x, weight) in weights.into_iter().enumerate() {
+                let i = x * 3 + c;
+                sum += weight * (8 * u32::from(samples[i]) + u32::from(samples[i + 9]));
+            }
+            expected.push(((sum + 76) / 153) as u8);
+        }
+    }
+    let source = from_bytes(&jpeg).unwrap();
+    let mut request = image_request(2, 2);
+    request.limits.max_bytes = 256;
+    let overview = source.prepare(&request).unwrap();
+    assert_eq!(
+        (overview.view.source_width, overview.view.source_height),
+        (9, 17)
+    );
+    assert_eq!((overview.view.width, overview.view.height), (1, 2));
+    assert_eq!(pixels(&overview.bytes), expected);
+}
+
+#[test]
+fn opaque_crops_drop_only_the_alpha_samples_at_full_precision() {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 3, 1);
+    encoder.set_color(png::ColorType::GrayscaleAlpha);
+    encoder.set_depth(png::BitDepth::Sixteen);
+    let samples = [1, 2, 255, 255, 3, 4, 255, 255, 5, 6, 255, 254];
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&samples)
+        .unwrap();
+    let source = from_bytes(&png).unwrap();
+    let decoded = source.decode().unwrap();
+    let mut req = image_request(3, 1);
+    assert_eq!(source.prepare(&req).unwrap().bytes.as_ref(), png);
+    assert_eq!(pixels(&decoded.prepare(&req).unwrap().bytes), samples);
+    req.region = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 1,
+    });
+    let crop = source.prepare(&req).unwrap();
+    assert_eq!(pixels(&crop.bytes), [1, 2, 3, 4]);
+    assert_eq!(crop.bytes, decoded.prepare(&req).unwrap().bytes);
+    assert_eq!(source.metadata().alpha, Some(true));
+    assert_eq!(decoded.metadata().alpha, Some(true));
+}
+
+#[test]
 fn tight_budgets_trigger_automatic_jpeg_retries_then_downscaling() {
     let mut input = Vec::new();
     let mut encoder = png::Encoder::new(&mut input, 64, 64);

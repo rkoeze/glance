@@ -78,13 +78,14 @@ core: "" {
   | {shape: rectangle}
   plan -> pass: "Image fits without re-encoding"
 
-  # src/codec.rs:8,177,218,230,247; src/render.rs:54,84,131,232
+  # src/codec.rs:8,36,65,234,285,297,316; src/render.rs:54,84,131,161
   pixels: |md
     **Render and encode**\
-    JPEG first for JPEGs, PNG first otherwise. Downscale if needed.
+    Reduced IDCT for JPEG overviews. Crop from originals.\
+    Drop fully opaque alpha. Try JPEG first for JPEGs, PNG otherwise.
 
-    `src/codec.rs` · `codec::prepare` and `codec::encode`\
-    `src/render.rs` · `Renderer::push` and `Renderer::shrink`
+    `src/codec.rs` · `jpeg_overview`, `strip_opaque_alpha`, `encode`\
+    `src/render.rs` · `Renderer::push`, `filter_row`, `shrink`
   | {shape: rectangle}
   plan -> pixels: "Crop, orient, resize\nor re-encode"
 

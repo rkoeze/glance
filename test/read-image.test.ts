@@ -102,7 +102,9 @@ test("a path-only read can fall back to JPEG and a crop recovers original pixels
   assert.equal(crop.content[0].mimeType, "image/png");
   const expected = new PNG({ width: 8, height: 8 });
   PNG.bitblt(image, expected, 20, 12, 8, 8, 0, 0);
-  assert.deepEqual(PNG.sync.read(Buffer.from(crop.content[0].data, "base64")).data, expected.data);
+  const png = PNG.sync.read(Buffer.from(crop.content[0].data, "base64"));
+  assert.equal(png.alpha, false);
+  assert.deepEqual(png.data, expected.data);
 });
 
 test("Pi sends only the JPEG when a trailer puts the file over budget", async t => {

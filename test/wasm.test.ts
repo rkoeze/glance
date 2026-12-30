@@ -159,6 +159,13 @@ test("PNG inputs prefer PNG and preserve transparency", () => {
   const result = alpha.prepare(requestFor(2, 1));
   assert.deepEqual([...PNG.sync.read(Buffer.from(result.bytes)).data], [0, 0, 255, 85, 0, 170, 85, 255]);
   result.free();
+
+  const crop = alpha.prepare({ ...requestFor(), region: { x: 1, y: 0, width: 2, height: 1 } });
+  const rgb = PNG.sync.read(Buffer.from(crop.bytes));
+  assert.equal(rgb.colorType, 2); // Opaque RGB, no alpha channel.
+  assert.deepEqual([...rgb.data], [0, 0, 255, 255, 0, 255, 0, 255]);
+  assert.equal(alpha.metadata().alpha, true);
+  crop.free();
   const interlaced = fromBytes(fixture("interlaced.png"));
   assert.equal(interlaced.metadata().interlaced, true);
   const encoded = interlaced.prepare(requestFor(2, 1));

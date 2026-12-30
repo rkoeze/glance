@@ -153,25 +153,32 @@ impl Renderer {
             return;
         }
 
-        // Integer overlap weights: each input pixel covers width × height units,
-        // each output pixel covers r.width × r.height. Never round between axes.
-        let mut top = y as u64 * self.height as u64;
-        let bottom = top + self.height as u64;
+        self.filter_row(row, y, 1, 1);
+    }
+
+    // A reduced JPEG sample spans d/n original pixels. Use the exact ratio, not
+    // the rounded-up decoded dimensions: the last row and column may be partial.
+    pub(crate) fn filter_row(&mut self, row: &[u8], y: u32, n: u32, d: u32) {
+        let src_h = u64::from(self.height * d);
+        let dst_h = u64::from(self.rect.height * n);
+        let dst_w = self.rect.width * n;
+        let mut top = u64::from(y) * src_h;
+        let bottom = (top + src_h).min(u64::from(self.height) * dst_h);
         while top < bottom {
-            let dy = top / r.height as u64;
-            let boundary = (dy + 1) * r.height as u64;
+            let dy = top / dst_h;
+            let boundary = (dy + 1) * dst_h;
             let end = boundary.min(bottom);
-            self.accumulate(row, end - top);
+            self.accumulate(row, end - top, self.width * d, dst_w);
             if end == boundary {
-                self.flush(dy as u32);
+                self.flush(dy as u32, u64::from(dst_w) * dst_h);
             }
             top = end;
         }
     }
 
-    fn accumulate(&mut self, row: &[u8], weight_y: u64) {
+    fn accumulate(&mut self, row: &[u8], weight_y: u64, src_w: u32, dst_w: u32) {
         let mut x = 0;
-        let mut remaining = self.rect.width;
+        let mut remaining = dst_w;
         let channels = self.channels;
         let alpha = channels.is_multiple_of(2);
         let mut samples = [0u64; 4];
@@ -190,7 +197,7 @@ impl Renderer {
                     *v *= a;
                 }
             }
-            let mut left = self.width;
+            let mut left = src_w;
             while left > 0 {
                 let overlap = remaining.min(left);
                 let area = overlap as u64 * weight_y;
@@ -200,15 +207,17 @@ impl Renderer {
                 left -= overlap;
                 remaining -= overlap;
                 if remaining == 0 {
-                    remaining = self.rect.width;
+                    remaining = dst_w;
                     x += 1;
+                    if x == self.sums.len() {
+                        return;
+                    }
                 }
             }
         }
     }
 
-    fn flush(&mut self, y: u32) {
-        let area = self.rect.width as u64 * self.rect.height as u64;
+    fn flush(&mut self, y: u32, area: u64) {
         for x in 0..self.width {
             let i = self.offset(x, y);
             let sum = std::mem::take(&mut self.sums[x as usize]);

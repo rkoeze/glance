@@ -133,7 +133,7 @@ pub(crate) fn png_reader(bytes: &[u8]) -> Result<png::Reader<Cursor<&[u8]>>> {
     decoder.read_info().map_err(|_| Error::Corrupt)
 }
 
-type JpegReader<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
+pub(crate) type JpegReader<'a> = JpegDecoder<ZCursor<&'a [u8]>>;
 
 pub(crate) fn jpeg_reader(bytes: &[u8]) -> Result<(JpegReader<'_>, ImageInfo, bool, usize)> {
     let options = DecoderOptions::default()

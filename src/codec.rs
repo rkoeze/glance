@@ -1,9 +1,9 @@
 use crate::{
-    Decoded, Error, Format, Limits, Metadata, Plan, PreparedImage, Result, inspect,
+    Decoded, Error, Format, Limits, Metadata, Plan, PreparedImage, Rect, Result, inspect,
     render::Renderer,
 };
 use std::io::{self, Cursor, Write};
-use zune_jpeg::{ScanlineReadStatus, ScanlineStatus};
+use zune_jpeg::{JpegScale, ScanlineReadStatus, ScanlineStatus};
 
 pub(crate) fn prepare(
     meta: &Metadata,
@@ -11,9 +11,72 @@ pub(crate) fn prepare(
     plan: Plan,
     limits: Limits,
 ) -> Result<PreparedImage<'static>> {
+    let pixels = match jpeg_overview(meta, bytes, plan)? {
+        Some(pixels) => pixels,
+        None => {
+            let mut render = Renderer::new(meta, plan);
+            rows(meta, bytes, |row| render.push(row))?;
+            render.finish()
+        }
+    };
+    encode(meta, pixels, plan, limits)
+}
+
+fn jpeg_reader<'a>(meta: &Metadata, bytes: &'a [u8]) -> Result<inspect::JpegReader<'a>> {
+    let (reader, _, scanline, _) = inspect::jpeg_reader(bytes)?;
+    if scanline != meta.scanline
+        || reader.dimensions() != Some((meta.stored_width as usize, meta.stored_height as usize))
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok(reader)
+}
+
+// Reduced IDCT is for whole-image overviews only. Crops always use original samples.
+fn jpeg_overview(meta: &Metadata, bytes: &[u8], plan: Plan) -> Result<Option<Vec<u8>>> {
+    if meta.format != Format::Jpeg
+        || plan.source_rect != Rect::full(meta.width, meta.height)
+        || meta.width.min(meta.height) < 8
+    {
+        return Ok(None);
+    }
+    // Round up to the next eighth so the area filter never has to upscale.
+    // For modest reductions the streaming decoder is cheaper than buffering planes.
+    let eighths = (8 * plan.width.max(plan.height)).div_ceil(meta.width.max(meta.height));
+    let scale = match eighths {
+        1 => JpegScale::Eighth,
+        2 => JpegScale::Quarter,
+        3 => JpegScale::ThreeEighths,
+        4 => JpegScale::Half,
+        _ => return Ok(None),
+    };
+    let mut reader = jpeg_reader(meta, bytes)?;
+    let Some((width, height)) = reader.scaled_dimensions(scale) else {
+        return Ok(None);
+    };
+    // zune holds reduced component planes in addition to the packed RGB buffer.
+    if width * height > 16_000_000 {
+        return Ok(None);
+    }
+    #[cfg(feature = "metrics")]
+    crate::metrics::decode();
+    let mut pixels = vec![0; width * height * 3];
+    reader
+        .decode_scaled_into(scale, &mut pixels)
+        .map_err(|_| Error::Corrupt)?;
+    drop(reader);
+    let n = scale.numerator() as u32;
+    let d = scale.denominator() as u32;
+    if meta.orientation == 1
+        && (meta.width * n, meta.height * n) == (plan.width * d, plan.height * d)
+    {
+        return Ok(Some(pixels));
+    }
     let mut render = Renderer::new(meta, plan);
-    rows(meta, bytes, |row| render.push(row))?;
-    encode(meta, render.finish(), plan, limits)
+    for (y, row) in pixels.chunks_exact(width * 3).enumerate() {
+        render.filter_row(row, y as u32, n, d);
+    }
+    Ok(Some(render.finish()))
 }
 
 pub(crate) fn decode(meta: &Metadata, bytes: &[u8]) -> Result<Decoded> {
@@ -66,12 +129,7 @@ fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()
             reader.finish().map_err(|_| Error::Corrupt)?;
         }
         Format::Jpeg => {
-            let (mut reader, _, scanline, _) = inspect::jpeg_reader(bytes)?;
-            if scanline != meta.scanline
-                || reader.dimensions() != Some((size.0 as usize, size.1 as usize))
-            {
-                return Err(Error::Corrupt);
-            }
+            let mut reader = jpeg_reader(meta, bytes)?;
             let mut session = reader.scanline_output();
             if session.start().map_err(|_| Error::Corrupt)? != ScanlineStatus::Ready
                 || session.output_row_bytes() != Some(stride)
@@ -172,43 +230,52 @@ fn png(
     writer.finish()
 }
 
-// Retry each quality against the same pixels. Do not discard alpha or overwrite
-// the rendered buffer: we may still need it for a smaller PNG.
+// Check the rendered region, not the source: a crop may exclude all transparency.
+fn strip_opaque_alpha(layout: &mut Metadata, pixels: &mut Vec<u8>) {
+    if layout.alpha != Some(true) {
+        return;
+    }
+    let sample = layout.sample_size();
+    let stride = layout.channels() * sample;
+    let colors = stride - sample;
+    if pixels
+        .chunks_exact(stride)
+        .any(|pixel| pixel[colors..].iter().any(|&a| a != 255))
+    {
+        return;
+    }
+    let mut dest = 0;
+    for src in (0..pixels.len()).step_by(stride) {
+        pixels.copy_within(src..src + colors, dest);
+        dest += colors;
+    }
+    pixels.truncate(dest);
+    layout.alpha = Some(false);
+    #[cfg(feature = "metrics")]
+    crate::metrics::copied(dest);
+}
+
+// Retry each quality against the same pixels. Any remaining alpha is meaningful.
 fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
     use jpeg_encoder::{ColorType, Encoder};
+    if meta.alpha == Some(true) {
+        return false;
+    }
     let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height)) else {
         return false;
     };
-    let channels = meta.channels();
-    let sample = meta.sample_size();
-    let stride = channels * sample;
-    if meta.alpha == Some(true)
-        && pixels
-            .chunks_exact(stride)
-            .any(|pixel| pixel[stride - sample..].iter().any(|&a| a != 255))
-    {
-        return false;
-    }
-
-    let mut converted;
-    let (samples, color) = match (channels, sample) {
-        (1, 1) => (pixels, ColorType::Luma),
-        (3, 1) => (pixels, ColorType::Rgb),
-        (4, 1) => (pixels, ColorType::Rgba),
-        _ => {
-            // Grayscale with alpha, or big-endian 16-bit samples.
-            let colors = if channels <= 2 { 1 } else { 3 };
-            converted = Vec::with_capacity(pixels.len() / stride * colors);
-            for pixel in pixels.chunks_exact(stride) {
-                converted.extend(pixel[..colors * sample].iter().step_by(sample));
-            }
-            let color = if colors == 1 {
-                ColorType::Luma
-            } else {
-                ColorType::Rgb
-            };
-            (converted.as_slice(), color)
-        }
+    let color = if meta.channels() == 1 {
+        ColorType::Luma
+    } else {
+        ColorType::Rgb
+    };
+    let converted;
+    let samples = if meta.sample_size() == 2 {
+        // Take the high byte of each big-endian sample for JPEG only.
+        converted = pixels.iter().step_by(2).copied().collect::<Vec<_>>();
+        &converted[..]
+    } else {
+        pixels
     };
     [80, 70, 55, 40]
         .into_iter()
@@ -228,17 +295,19 @@ pub(crate) fn encode(
         over_limit: false,
     };
     let jpeg_first = meta.format == Format::Jpeg;
+    let mut layout = meta.clone();
     let format = loop {
-        if jpeg_first && jpeg(&mut out, meta, plan, &pixels) {
+        strip_opaque_alpha(&mut layout, &mut pixels);
+        if jpeg_first && jpeg(&mut out, &layout, plan, &pixels) {
             break Format::Jpeg;
         }
         if [png::Compression::Fast, png::Compression::Balanced]
             .into_iter()
-            .any(|compression| out.attempt(|out| png(out, meta, plan, &pixels, compression)))
+            .any(|compression| out.attempt(|out| png(out, &layout, plan, &pixels, compression)))
         {
             break Format::Png;
         }
-        if !jpeg_first && jpeg(&mut out, meta, plan, &pixels) {
+        if !jpeg_first && jpeg(&mut out, &layout, plan, &pixels) {
             break Format::Jpeg;
         }
 
@@ -253,7 +322,7 @@ pub(crate) fn encode(
             max_height: edge,
             ..limits
         });
-        pixels = Renderer::shrink(meta, &pixels, plan, width, height);
+        pixels = Renderer::shrink(&layout, &pixels, plan, width, height);
         plan.width = width;
         plan.height = height;
     };
