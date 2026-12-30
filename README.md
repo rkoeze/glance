@@ -6,21 +6,33 @@ File paths must resolve to regular files. Symlinks to regular files are supporte
 
 If a JPEG file doesn't end in `FF D9`, Glance follows the JPEG markers to find the end of the primary image. It skips trailing camera metadata or padding and rejects a missing end marker. `Metadata.encoded_len` still counts the whole file; only the returned image counts toward the output byte limit.
 
-## Build and test
+## Install in Pi
 
-Use a current stable Rust toolchain and Node 22.19+:
+With Pi and Node 22.19+:
+
+```sh
+pi install git:github.com/rkoeze/glance
+```
+
+Restart Pi or run `/reload`, then ask an image-capable model to use `read_image` on a local file. The extension includes the compiled Wasm and Node bindings. No Rust toolchain or build step is needed. See [third-party notices](extensions/pi-glance/THIRD-PARTY.md).
+
+To update, run `pi update git:github.com/rkoeze/glance` and reload. The tool doesn't replace Pi's built-in `read` or process prompt attachments. To offer only this tool, start Pi with `pi --tools read_image`.
+
+## Development
+
+From a local checkout, run `npm ci` and `npm run check && npm test` to test the shipped package. Try it with `pi -e ./extensions/pi-glance/index.ts`.
+
+To rebuild after Rust changes, use Rust 1.96.0 and wasm-bindgen CLI 0.2.130 to match CI:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.130
-npm ci
-npm run build                 # release Wasm + Node bindings in extensions/pi-glance/pkg/
+npm run build
 cargo test --release --locked --features metrics
 npm run check && npm test
-pi -e ./extensions/pi-glance/index.ts
 ```
 
-Run `npm run build` after changing Rust. The generated package is not checked in. The tool doesn't replace Pi's built-in `read` or process prompt attachments. To offer only this tool, add `--tools read_image`.
+Include the regenerated `extensions/pi-glance/pkg/` files with Rust changes. CI rebuilds and compares them. The metrics build (`npm run build -- --metrics`) writes to `target/instrumented/` instead.
 
 ## Pi tool
 
