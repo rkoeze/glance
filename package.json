@@ -9,7 +9,7 @@
   "scripts": {
     "build": "node scripts/build-wasm.mjs",
     "check": "tsc --noEmit",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@earendil-works/pi-durable": "1.10.0"

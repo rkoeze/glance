@@ -43,7 +43,7 @@ fn open_rejects_a_fifo_without_waiting_for_a_writer() {
 
 #[test]
 fn boundaries() {
-    let bytes = include_bytes!("../test/fixtures/exif-1.png");
+    let bytes = include_bytes!("fixtures/exif-1.png");
     assert!(matches!(
         inspect(&bytes[..24], bytes.len()).unwrap(),
         Inspection::NeedMore(_)
@@ -123,10 +123,9 @@ struct Case {
 
 #[test]
 fn still_formats_upright_crops_and_retained_pixels() {
-    let cases: Vec<Case> =
-        serde_json::from_str(include_str!("../test/fixtures/cases.json")).unwrap();
+    let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
     for case in cases {
-        let src = open(format!("test/fixtures/{}", case.file)).unwrap();
+        let src = open(format!("tests/fixtures/{}", case.file)).unwrap();
         let meta = src.metadata().clone();
         assert_eq!(
             (meta.width, meta.height, meta.orientation),
@@ -167,7 +166,7 @@ fn still_formats_upright_crops_and_retained_pixels() {
 
 #[test]
 fn zoom_and_reuse() {
-    let src = open("test/fixtures/screen.png").unwrap();
+    let src = open("tests/fixtures/screen.png").unwrap();
     let mut req = image_request(1280, 720);
     let overview = src.prepare(&req).unwrap().view;
     let panel = Rect {
@@ -192,7 +191,7 @@ fn zoom_and_reuse() {
     req.region = Some(region);
     assert!(!overview.compatible("v1", "v1", &req));
     let crop = src.prepare(&req).unwrap();
-    let expected = pixels(&std::fs::read("test/fixtures/screen.png").unwrap());
+    let expected = pixels(&std::fs::read("tests/fixtures/screen.png").unwrap());
     for (y, row) in pixels(&crop.bytes).chunks_exact(720 * 3).enumerate() {
         let i = ((300 + y) * 3840 + 1200) * 3;
         assert_eq!(row, &expected[i..i + row.len()]);
@@ -219,18 +218,18 @@ fn zoom_and_reuse() {
 
 #[test]
 fn fractional_area_depth_transparency_and_format_selection() {
-    let alpha = open("test/fixtures/alpha.png").unwrap();
+    let alpha = open("tests/fixtures/alpha.png").unwrap();
     let mut req = image_request(2, 1);
     assert_eq!(
         pixels(&alpha.prepare(&req).unwrap().bytes),
         [0, 0, 255, 85, 0, 170, 85, 255]
     );
-    let gray = open("test/fixtures/gray16.png").unwrap();
+    let gray = open("tests/fixtures/gray16.png").unwrap();
     assert_eq!(pixels(&gray.prepare(&req).unwrap().bytes), [0, 86, 171, 0]);
-    let interlaced = open("test/fixtures/interlaced.png").unwrap();
+    let interlaced = open("tests/fixtures/interlaced.png").unwrap();
     assert_eq!(interlaced.metadata().interlaced, Some(true));
     assert_eq!(pixels(&interlaced.prepare(&req).unwrap().bytes), [7, 9]);
-    let webp = open("test/fixtures/grid.webp").unwrap();
+    let webp = open("tests/fixtures/grid.webp").unwrap();
     req = image_request(5, 3);
     let image = webp.prepare(&req).unwrap();
     assert!(matches!(image.bytes, Cow::Borrowed(_)));
@@ -418,7 +417,7 @@ fn tight_budgets_trigger_automatic_jpeg_retries_then_downscaling() {
 
 #[test]
 fn downscaled_overview_maps_back_to_upright_original_pixels() {
-    let source = open("test/fixtures/exif-6.png").unwrap();
+    let source = open("tests/fixtures/exif-6.png").unwrap();
     let direct = source.prepare(&image_request(2, 3)).unwrap();
     let mut req = image_request(3, 5);
     req.limits.max_bytes = 103; // Balanced PNG fits at 2 × 3, not at 3 × 5.
@@ -450,7 +449,7 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
 
 #[test]
 fn jpeg_trailers_do_not_count_toward_the_output_budget() {
-    let mut jpeg = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
+    let mut jpeg = include_bytes!("fixtures/baseline.jpg").to_vec();
     // An embedded thumbnail ends before the primary image's first scan.
     jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
     let mut req = image_request(5, 3);
@@ -479,7 +478,7 @@ fn jpeg_trailers_do_not_count_toward_the_output_budget() {
 
 #[test]
 fn jpeg_trailers_preserve_progressive_scans() {
-    let jpeg = include_bytes!("../test/fixtures/progressive.jpg");
+    let jpeg = include_bytes!("fixtures/progressive.jpg");
     let file = [jpeg.as_slice(), &[0; 8192]].concat();
     let source = from_bytes(&file).unwrap();
     let req = image_request(2, 2);
@@ -494,7 +493,7 @@ fn jpeg_trailers_preserve_progressive_scans() {
 
 #[test]
 fn jpeg_requires_the_primary_image_end_marker() {
-    let mut jpeg = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
+    let mut jpeg = include_bytes!("fixtures/baseline.jpg").to_vec();
     jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
     let truncated = &jpeg[..jpeg.len() - 2];
     for suffix in [
@@ -521,7 +520,7 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
         bytes[sof + 5..sof + 7].copy_from_slice(&h.to_be_bytes());
         bytes[sof + 7..sof + 9].copy_from_slice(&w.to_be_bytes());
     }
-    let mut baseline = include_bytes!("../test/fixtures/baseline.jpg").to_vec();
+    let mut baseline = include_bytes!("fixtures/baseline.jpg").to_vec();
     resize_header(&mut baseline, 12901, 22870);
     let source = from_bytes(&baseline).unwrap();
     assert!(matches!(source.decode(), Err(Error::Resource(_))));
@@ -530,7 +529,7 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
         Err(Error::Resource(_))
     ));
 
-    let mut progressive = include_bytes!("../test/fixtures/progressive.jpg").to_vec();
+    let mut progressive = include_bytes!("fixtures/progressive.jpg").to_vec();
     resize_header(&mut progressive, 12901, 22870);
     assert!(matches!(from_bytes(&progressive), Err(Error::Resource(_))));
 
@@ -554,11 +553,11 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
 fn malformed_animated_and_resource_errors() {
     for path in ["animated.webp", "animated.png"] {
         assert!(matches!(
-            open(format!("test/fixtures/{path}")),
+            open(format!("tests/fixtures/{path}")),
             Err(Error::Unsupported)
         ));
     }
-    let mut bytes = include_bytes!("../test/fixtures/exif-1.png").to_vec();
+    let mut bytes = include_bytes!("fixtures/exif-1.png").to_vec();
     assert!(matches!(
         from_bytes(&bytes[..bytes.len() - 1]),
         Err(Error::Corrupt)

@@ -4,7 +4,7 @@ use glance::{Format, Limits, Rect, Request, metrics::counts, open};
 #[test]
 fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
     let start = counts();
-    let source = open("test/fixtures/screen.png").unwrap();
+    let source = open("tests/fixtures/screen.png").unwrap();
     let metadata = source.metadata().clone();
     let mut request = Request {
         region: None,
@@ -42,7 +42,7 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
     assert_eq!(counts().source_rasters - start.source_rasters, 1);
     assert_eq!(counts().encode_attempts - start.encode_attempts, 3);
 
-    let jpeg = open("test/fixtures/baseline.jpg").unwrap();
+    let jpeg = open("tests/fixtures/baseline.jpg").unwrap();
     request.region = Some(Rect {
         x: 1,
         y: 0,

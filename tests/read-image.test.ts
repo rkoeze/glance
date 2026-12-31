@@ -50,7 +50,7 @@ test("read_image exposes only a path and an optional integer region", () => {
 
 test("detects content and resolves the current model and file again on every call", async t => {
   const { file, read, resize } = await workspace(t);
-  const small = await readFile("test/fixtures/exif-1.png");
+  const small = await readFile("tests/fixtures/exif-1.png");
   await writeFile(file, small);
   resize.maxBytes = small.toString("base64").length + 1;
   const first = await read("@image.jpg");
@@ -70,7 +70,7 @@ test("detects content and resolves the current model and file again on every cal
   assert.match(exhausted.content[0].text, /Original 5 × 3.*byte budget.*Try a smaller region/);
   delete resize.maxBytes;
   resize.maxWidth = 3;
-  await writeFile(file, await readFile("test/fixtures/grid.webp"));
+  await writeFile(file, await readFile("tests/fixtures/grid.webp"));
   const result = await read(file);
   assert.ok("width" in result.details);
   assert.equal(result.details.width, 3);
@@ -109,7 +109,7 @@ test("a path-only read can fall back to JPEG and a crop recovers original pixels
 
 test("Pi sends only the JPEG when a trailer puts the file over budget", async t => {
   const { file, read, resize } = await workspace(t);
-  const jpeg = await readFile("test/fixtures/baseline.jpg");
+  const jpeg = await readFile("tests/fixtures/baseline.jpg");
   await writeFile(file, Buffer.concat([jpeg, Buffer.alloc(8192)]));
   const data = jpeg.toString("base64");
   resize.maxBytes = data.length + 1;
@@ -119,7 +119,7 @@ test("Pi sends only the JPEG when a trailer puts the file over budget", async t 
 
 test("Pi preserves an in-bounds WebP for a custom provider", async t => {
   const { read } = await workspace(t);
-  const path = resolve("test/fixtures/grid.webp");
+  const path = resolve("tests/fixtures/grid.webp");
   const { content } = await read(path);
   assert.deepEqual(content[0], { type: "image", mimeType: "image/webp", data: await readFile(path, "base64") });
   assert.strictEqual(await normalizeToolResultImages(content), content);
@@ -127,7 +127,7 @@ test("Pi preserves an in-bounds WebP for a custom provider", async t => {
 
 test("an exact Base64 limit keeps the PNG lossless and prevents a second resize by Pi", async t => {
   const { read, resize } = await workspace(t);
-  const file = resolve("test/fixtures/exif-1.png");
+  const file = resolve("tests/fixtures/exif-1.png");
   const original = await readFile(file);
   resize.maxBytes = original.toString("base64").length;
 
@@ -143,7 +143,7 @@ test("an exact Base64 limit keeps the PNG lossless and prevents a second resize 
 
 test("Pi default image handling preserves the overview and zoom byte-for-byte", async t => {
   const { read, resize } = await workspace(t);
-  const file = resolve("test/fixtures/screen.png");
+  const file = resolve("tests/fixtures/screen.png");
   const defaults = await read(file);
   assert.ok("width" in defaults.details);
   assert.equal(defaults.details.width, DEFAULT_IMAGE_LIMITS.maxWidth);
@@ -185,7 +185,7 @@ test("a FIFO without a writer cannot block the next image", { skip: process.plat
   const { file, read, ctx } = await workspace(t);
   execFileSync("mkfifo", [file]);
   const link = join(ctx.cwd, "link.png");
-  await symlink(resolve("test/fixtures/exif-1.png"), link);
+  await symlink(resolve("tests/fixtures/exif-1.png"), link);
 
   // Release a blocking open if it regresses, so the test fails instead of hanging.
   let neededWriter = false;
@@ -206,12 +206,12 @@ test("cancelling a queued read settles before the active read without releasing 
   const { read, file } = await workspace(t);
   const controller = new AbortController();
   const order: string[] = [];
-  const first = read(resolve("test/fixtures/screen.png")).then(result => {
+  const first = read(resolve("tests/fixtures/screen.png")).then(result => {
     order.push("first");
     return result;
   });
   const cancelled = read(file, undefined, controller.signal);
-  const last = read(resolve("test/fixtures/exif-1.png")).then(result => {
+  const last = read(resolve("tests/fixtures/exif-1.png")).then(result => {
     order.push("last");
     return result;
   });
@@ -227,14 +227,14 @@ test("cancelling a queued read settles before the active read without releasing 
 
 test("failures return text only, with original upright bounds for a bad region", async t => {
   const { file, read } = await workspace(t);
-  for (const data of [null, "not an image", (await readFile("test/fixtures/exif-1.png")).subarray(0, 33)]) {
+  for (const data of [null, "not an image", (await readFile("tests/fixtures/exif-1.png")).subarray(0, 33)]) {
     if (data) await writeFile(file, data);
     const result = await read(file);
     assert.equal(result.isError, true);
     assert.equal(result.content.length, 1);
     assert.equal(result.content[0].type, "text");
   }
-  await writeFile(file, await readFile("test/fixtures/exif-6.png"));
+  await writeFile(file, await readFile("tests/fixtures/exif-6.png"));
   for (const x of [3, -1, 0.5]) {
     const failure = await read(file, { x, y: 0, width: 1, height: 1 });
     assert.equal(failure.isError, true);

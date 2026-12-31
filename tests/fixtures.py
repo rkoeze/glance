@@ -1,4 +1,4 @@
-"""Regenerate the small, shared correctness fixtures: uv run --with pillow --with pypng test/fixtures.py."""
+"""Regenerate the small, shared correctness fixtures: uv run --with pillow --with pypng tests/fixtures.py."""
 import json
 from pathlib import Path
 

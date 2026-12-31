@@ -5,7 +5,7 @@ import { PNG } from "pngjs";
 import { fromBytes, inspectFile, type Request } from "../extensions/pi-glance/bindings.ts";
 import { inspect } from "../extensions/pi-glance/pkg/glance.js";
 
-const fixture = (name: string) => readFileSync(`test/fixtures/${name}`);
+const fixture = (name: string) => readFileSync(`tests/fixtures/${name}`);
 const requestFor = (w = 1280, h = 720): Request => ({
   limits: { maxWidth: w, maxHeight: h, maxBytes: 3_538_944 },
 });
@@ -41,7 +41,7 @@ test("bounded prefix, exact limits, no host copy, overages and impossible constr
   for (const file of ["animated.webp", "animated.png"]) {
     assert.throws(() => fromBytes(fixture(file)), { name: "Unsupported" });
   }
-  const retained = inspectFile("test/fixtures/screen.png");
+  const retained = inspectFile("tests/fixtures/screen.png");
   assert.ok(retained.bytesRead < retained.metadata.encodedLen);
 });
 
