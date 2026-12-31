@@ -36,12 +36,16 @@ class Source {
 
 export type { Source };
 
-function readUntil(fd: number, bytes: Buffer, offset: number) {
+function readTo(fd: number, size: number, prefix?: Buffer): Buffer {
+  if (prefix?.length === size) return prefix;
+  const bytes = Buffer.allocUnsafeSlow(size);
+  let offset = prefix?.copy(bytes) ?? 0;
   while (offset < bytes.length) {
     const n = readSync(fd, bytes, offset, bytes.length - offset, null);
     if (!n) throw new Error("Image changed while reading");
     offset += n;
   }
+  return bytes;
 }
 
 // Bind once so the benchmark can use its instrumented Wasm build.
@@ -57,8 +61,6 @@ export function createBindings(inspectPrefix: typeof inspect) {
     }
   }
 
-  // Keep a single descriptor and never read the same bytes from disk twice.
-  // Metadata-only callers close it without reading the rest of the file.
   function withHeader<T>(path: string, use: (header: Header, fd: number, prefix: Buffer, size: number) => T): T {
     // A blocking open on a FIFO would never reach the descriptor check without a writer.
     const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
@@ -67,16 +69,12 @@ export function createBindings(inspectPrefix: typeof inspect) {
       if (!stat.isFile()) throw new Error("Expected a regular image file");
       const { size } = stat;
       if (size > 0xffff_ffff) throw new RangeError("Image exceeds file size limit");
-      let prefix = Buffer.allocUnsafeSlow(Math.min(4096, size));
-      readUntil(fd, prefix, 0);
+      let prefix = readTo(fd, Math.min(4096, size));
       for (;;) {
         const header = inspectPrefix(prefix, size);
         try {
           if (!header.needed) return use(header, fd, prefix, size);
-          const next = Buffer.allocUnsafeSlow(header.needed);
-          prefix.copy(next);
-          readUntil(fd, next, prefix.length);
-          prefix = next;
+          prefix = readTo(fd, header.needed, prefix);
         } finally {
           header.free();
         }
@@ -95,13 +93,7 @@ export function createBindings(inspectPrefix: typeof inspect) {
   function withSource<T>(path: string, request: Request | undefined, use: (source: Source) => T): T {
     return withHeader(path, (header, fd, prefix, size) => {
       if (request) header.validate(request);
-      let bytes = prefix;
-      if (size > prefix.length) {
-        bytes = Buffer.allocUnsafeSlow(size);
-        prefix.copy(bytes);
-        readUntil(fd, bytes, prefix.length);
-      }
-      return use(new Source(header, bytes));
+      return use(new Source(header, readTo(fd, size, prefix)));
     });
   }
 

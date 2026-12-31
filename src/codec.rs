@@ -93,7 +93,20 @@ pub(crate) fn decode(meta: &Metadata, bytes: &[u8]) -> Result<Decoded> {
     })
 }
 
-/// The scanline and retained-pixel paths share the same decoder and sample layout.
+fn buffered_rows<T, E>(
+    frame_len: usize,
+    stride: usize,
+    read: impl FnOnce(&mut [u8]) -> std::result::Result<T, E>,
+    push: impl FnMut(&[u8]),
+) -> Result<()> {
+    #[cfg(feature = "metrics")]
+    crate::metrics::source_raster();
+    let mut frame = vec![0; frame_len];
+    read(&mut frame).map_err(|_| Error::Corrupt)?;
+    frame.chunks_exact(stride).for_each(push);
+    Ok(())
+}
+
 fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()> {
     #[cfg(feature = "metrics")]
     crate::metrics::decode();
@@ -110,13 +123,7 @@ fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()
                 return Err(Error::Corrupt);
             }
             if reader.info().interlaced {
-                #[cfg(feature = "metrics")]
-                crate::metrics::source_raster();
-                let mut frame = vec![0; frame_len];
-                reader.next_frame(&mut frame).map_err(|_| Error::Corrupt)?;
-                for row in frame.chunks_exact(stride) {
-                    push(row);
-                }
+                buffered_rows(frame_len, stride, |frame| reader.next_frame(frame), push)?;
             } else {
                 for _ in 0..size.1 {
                     let row = reader
@@ -159,13 +166,7 @@ fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()
             {
                 return Err(Error::Corrupt);
             }
-            #[cfg(feature = "metrics")]
-            crate::metrics::source_raster();
-            let mut frame = vec![0; frame_len];
-            reader.read_image(&mut frame).map_err(|_| Error::Corrupt)?;
-            for row in frame.chunks_exact(stride) {
-                push(row);
-            }
+            buffered_rows(frame_len, stride, |frame| reader.read_image(frame), push)?;
         }
     }
     Ok(())
@@ -255,7 +256,6 @@ fn strip_opaque_alpha(layout: &mut Metadata, pixels: &mut Vec<u8>) {
     crate::metrics::copied(dest);
 }
 
-// Retry each quality against the same pixels. Any remaining alpha is meaningful.
 fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
     use jpeg_encoder::{ColorType, Encoder};
     if meta.alpha == Some(true) {

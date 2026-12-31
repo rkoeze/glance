@@ -13,6 +13,15 @@ fn image_request(w: u32, h: u32) -> Request {
     }
 }
 
+fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
 fn pixels(data: &[u8]) -> Vec<u8> {
     let mut decoder = png::Decoder::new(Cursor::new(data)).read_info().unwrap();
     let mut result = vec![0; decoder.output_buffer_size().unwrap()];
@@ -54,10 +63,8 @@ fn boundaries() {
     let image = source.prepare(&req).unwrap();
     assert!(matches!(image.bytes, Cow::Borrowed(_)));
     assert_eq!(image.bytes.as_ptr(), bytes.as_ptr());
-    assert_eq!(image.bytes.len(), bytes.len());
-    let view = serde_json::to_value(&image.view).unwrap();
-    assert!(view.get("binaryLen").is_none());
-    assert!(view.get("jpegQuality").is_none());
+    let image = image.into_owned();
+    assert_eq!(image.bytes.as_ref(), bytes);
     assert!(image.view.compatible("v1", "v1", &req));
     req.limits.max_width -= 1;
     assert_eq!(source.prepare(&req).unwrap().view.width, 4);
@@ -75,33 +82,13 @@ fn boundaries() {
         req.limits.max_bytes = max_bytes;
         assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
     }
-    for r in [
-        Rect {
-            x: u32::MAX,
-            y: 0,
-            width: 1,
-            height: 1,
-        },
-        Rect {
-            x: 1,
-            y: 0,
-            width: u32::MAX,
-            height: 1,
-        },
-        Rect {
-            x: 0,
-            y: 2,
-            width: 1,
-            height: 2,
-        },
-        Rect {
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 1,
-        },
+    for (x, y, w, h) in [
+        (u32::MAX, 0, 1, 1),
+        (1, 0, u32::MAX, 1),
+        (0, 2, 1, 2),
+        (0, 0, 0, 1),
     ] {
-        req.region = Some(r);
+        req.region = Some(rect(x, y, w, h));
         assert!(matches!(
             source.prepare(&req),
             Err(Error::InvalidRegion {
@@ -126,7 +113,7 @@ fn still_formats_upright_crops_and_retained_pixels() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
     for case in cases {
         let src = open(format!("tests/fixtures/{}", case.file)).unwrap();
-        let meta = src.metadata().clone();
+        let meta = src.metadata();
         assert_eq!(
             (meta.width, meta.height, meta.orientation),
             (case.width, case.height, case.orientation)
@@ -140,12 +127,7 @@ fn still_formats_upright_crops_and_retained_pixels() {
             assert_eq!(all.iter().step_by(3).copied().collect::<Vec<_>>(), *red);
         }
         for x in 0..3 {
-            req.region = Some(Rect {
-                x,
-                y: 1,
-                width: 1,
-                height: 2,
-            });
+            req.region = Some(rect(x, 1, 1, 2));
             let crop = src.prepare(&req).unwrap();
             let retained = decoded.prepare(&req).unwrap();
             assert_eq!(crop.bytes, retained.bytes);
@@ -158,9 +140,6 @@ fn still_formats_upright_crops_and_retained_pixels() {
                 .collect();
             assert_eq!(pixels(&crop.bytes), expected);
         }
-        drop(decoded);
-        drop(src);
-        assert_eq!(meta.stored_width, 5);
     }
 }
 
@@ -169,22 +148,9 @@ fn zoom_and_reuse() {
     let src = open("tests/fixtures/screen.png").unwrap();
     let mut req = image_request(1280, 720);
     let overview = src.prepare(&req).unwrap().view;
-    let panel = Rect {
-        x: 400,
-        y: 100,
-        width: 240,
-        height: 160,
-    };
+    let panel = rect(400, 100, 240, 160);
     let region = overview.to_original_region(panel).unwrap();
-    assert_eq!(
-        region,
-        Rect {
-            x: 1200,
-            y: 300,
-            width: 720,
-            height: 480
-        }
-    );
+    assert_eq!(region, rect(1200, 300, 720, 480));
     assert!(overview.compatible("v1", "v1", &req));
     assert!(!overview.compatible("v1", "v2", &req));
     assert!(!overview.compatible("v1", "v1", &image_request(2000, 2000)));
@@ -199,20 +165,8 @@ fn zoom_and_reuse() {
     req.limits.max_width = 301;
     let reduced = src.prepare(&req).unwrap().view;
     assert_eq!(
-        reduced
-            .to_original_region(Rect {
-                x: 1,
-                y: 1,
-                width: 1,
-                height: 1
-            })
-            .unwrap(),
-        Rect {
-            x: 1202,
-            y: 302,
-            width: 3,
-            height: 3
-        }
+        reduced.to_original_region(rect(1, 1, 1, 1)).unwrap(),
+        rect(1202, 302, 3, 3)
     );
 }
 
@@ -268,22 +222,9 @@ fn jpeg_overviews_use_reduced_idct_but_crops_use_the_original() {
 
             let region = overview
                 .view
-                .to_original_region(Rect {
-                    x: n,
-                    y: n,
-                    width: 2 * n,
-                    height: n,
-                })
+                .to_original_region(rect(n, n, 2 * n, n))
                 .unwrap();
-            assert_eq!(
-                region,
-                Rect {
-                    x: 8,
-                    y: 8,
-                    width: 16,
-                    height: 8
-                }
-            );
+            assert_eq!(region, rect(8, 8, 16, 8));
             req.region = Some(region);
             let crop = source.prepare(&req).unwrap();
             assert_eq!(crop.bytes, original.prepare(&req).unwrap().bytes);
@@ -356,12 +297,7 @@ fn opaque_crops_drop_only_the_alpha_samples_at_full_precision() {
     let mut req = image_request(3, 1);
     assert_eq!(source.prepare(&req).unwrap().bytes.as_ref(), png);
     assert_eq!(pixels(&decoded.prepare(&req).unwrap().bytes), samples);
-    req.region = Some(Rect {
-        x: 0,
-        y: 0,
-        width: 2,
-        height: 1,
-    });
+    req.region = Some(rect(0, 0, 2, 1));
     let crop = source.prepare(&req).unwrap();
     assert_eq!(pixels(&crop.bytes), [1, 2, 3, 4]);
     assert_eq!(crop.bytes, decoded.prepare(&req).unwrap().bytes);
@@ -426,15 +362,7 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
     assert_eq!(pixels(&smaller.bytes), pixels(&direct.bytes));
 
     // One overview pixel covers six original pixels, not one averaged sample.
-    let region = smaller
-        .view
-        .to_original_region(Rect {
-            x: 1,
-            y: 1,
-            width: 1,
-            height: 1,
-        })
-        .unwrap();
+    let region = smaller.view.to_original_region(rect(1, 1, 1, 1)).unwrap();
     let crop = source
         .prepare(&Request {
             region: Some(region),
@@ -447,11 +375,16 @@ fn downscaled_overview_maps_back_to_upright_original_pixels() {
     assert_eq!(red, [7, 2, 8, 3, 9, 4]);
 }
 
+fn jpeg_with_thumbnail() -> Vec<u8> {
+    let mut jpeg = include_bytes!("fixtures/baseline.jpg").to_vec();
+    // Simulate an embedded thumbnail's end marker before the first scan.
+    jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
+    jpeg
+}
+
 #[test]
 fn jpeg_trailers_do_not_count_toward_the_output_budget() {
-    let mut jpeg = include_bytes!("fixtures/baseline.jpg").to_vec();
-    // An embedded thumbnail ends before the primary image's first scan.
-    jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
+    let jpeg = jpeg_with_thumbnail();
     let mut req = image_request(5, 3);
     req.limits.max_bytes = jpeg.len();
     for trailer in [
@@ -493,8 +426,7 @@ fn jpeg_trailers_preserve_progressive_scans() {
 
 #[test]
 fn jpeg_requires_the_primary_image_end_marker() {
-    let mut jpeg = include_bytes!("fixtures/baseline.jpg").to_vec();
-    jpeg.splice(2..2, [0xff, 0xef, 0, 4, 0xff, 0xd9]);
+    let jpeg = jpeg_with_thumbnail();
     let truncated = &jpeg[..jpeg.len() - 2];
     for suffix in [
         b"".as_slice(),

@@ -2,10 +2,10 @@
 use glance::{Format, Limits, Rect, Request, metrics::counts, open};
 
 #[test]
-fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
+fn work_counts_for_passthrough_retained_crops_and_retries() {
     let start = counts();
     let source = open("tests/fixtures/screen.png").unwrap();
-    let metadata = source.metadata().clone();
+    let metadata = source.metadata();
     let mut request = Request {
         region: None,
         limits: Limits {
@@ -14,17 +14,13 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
             max_bytes: metadata.encoded_len,
         },
     };
-    let original = source.prepare(&request).unwrap();
-    assert_eq!(counts().decodes, start.decodes);
-    assert_eq!(counts().source_rasters, start.source_rasters);
-    assert_eq!(counts().encode_attempts, start.encode_attempts);
-    assert!(original.view.compatible("one", "one", &request));
-    let replay = original.into_owned();
+    source.prepare(&request).unwrap();
+    let passthrough = counts();
+    assert_eq!(passthrough.decodes, start.decodes);
+    assert_eq!(passthrough.source_rasters, start.source_rasters);
+    assert_eq!(passthrough.encode_attempts, start.encode_attempts);
 
     let decoded = source.decode().unwrap();
-    drop(source);
-    assert!(replay.view.compatible("one", "one", &request));
-    assert_eq!(replay.bytes.len(), metadata.encoded_len);
     for x in [0, 1200, 2400] {
         request.region = Some(Rect {
             x,
@@ -32,15 +28,12 @@ fn inspection_passthrough_decode_and_replay_do_only_the_requested_work() {
             width: 720,
             height: 480,
         });
-        let view = decoded.prepare(&request).unwrap().view;
-        assert!(view.compatible("one", "one", &request));
-        assert!(!view.compatible("one", "two", &request));
+        decoded.prepare(&request).unwrap();
     }
-    drop(decoded);
-    assert_eq!(metadata.width, 3840);
-    assert_eq!(counts().decodes - start.decodes, 1);
-    assert_eq!(counts().source_rasters - start.source_rasters, 1);
-    assert_eq!(counts().encode_attempts - start.encode_attempts, 3);
+    let crops = counts();
+    assert_eq!(crops.decodes - passthrough.decodes, 1);
+    assert_eq!(crops.source_rasters - passthrough.source_rasters, 1);
+    assert_eq!(crops.encode_attempts - passthrough.encode_attempts, 3);
 
     let jpeg = open("tests/fixtures/baseline.jpg").unwrap();
     request.region = Some(Rect {

@@ -28,7 +28,8 @@ for name in ["grid.webp", "oriented.webp", "baseline.jpg", "progressive.jpg", "g
     image = Image.open(root / name)
     upright = ImageOps.exif_transpose(image)
     cases.append(dict(file=name, orientation=image.getexif().get(274, 1), width=upright.width, height=upright.height))
-(root / "cases.json").write_text(json.dumps(cases, indent=2) + "\n")
+rows = ",\n".join(f"  {json.dumps(case)}" for case in cases)
+(root / "cases.json").write_text(f"[\n{rows}\n]\n")
 
 with (root / "interlaced.png").open("wb") as f:
     png.Writer(5, 3, greyscale=True, interlace=True).write(f, [list(range(i, i + 5)) for i in [1, 6, 11]])
