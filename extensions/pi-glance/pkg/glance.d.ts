@@ -1,32 +1,33 @@
 /* tslint:disable */
 /* eslint-disable */
-
-export class Decoded {
-    private constructor();
-    free(): void;
-    [Symbol.dispose](): void;
-    prepare(value: any): Prepared;
+export type Region = { x: number; y: number; width: number; height: number };
+type Format = "png" | "jpeg" | "webp";
+export interface Request {
+    region?: Region;
+    limits: { maxWidth: number; maxHeight: number; maxBytes: number };
 }
+export interface View {
+    format: Format;
+    width: number;
+    height: number;
+    sourceWidth: number;
+    sourceHeight: number;
+    sourceRect: Region;
+}
+export interface PreparedImage {
+    bytes: Uint8Array;
+    view: View;
+}
+
+
 
 export class Header {
     private constructor();
     free(): void;
     [Symbol.dispose](): void;
-    decode(bytes: Uint8Array): Decoded;
-    metadata(): any;
-    prepare(bytes: Uint8Array, value: any): Prepared;
-    validate(value: any): void;
+    prepare(bytes: Uint8Array, value: Request): PreparedImage;
+    validate(value: Request): void;
     readonly needed: number;
-}
-
-export class Prepared {
-    private constructor();
-    free(): void;
-    [Symbol.dispose](): void;
-    compatible(saved: string, current: string, value: any): boolean;
-    info(): any;
-    toOriginalRegion(rect: any): any;
-    readonly bytes: Uint8Array;
 }
 
 export function inspect(prefix: Uint8Array | number[], file_len: number): Header;

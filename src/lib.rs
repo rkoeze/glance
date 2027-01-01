@@ -1,4 +1,6 @@
 //! Prepare still images within caller-supplied limits. No global image cache.
+#[cfg(feature = "benchmarks")]
+pub mod benchmark;
 mod codec;
 mod inspect;
 #[cfg(feature = "metrics")]
@@ -7,9 +9,8 @@ mod render;
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
-pub use inspect::{Inspection, MAX_FILE_BYTES, MAX_HEADER_BYTES, Metadata, inspect};
+use inspect::{MAX_FILE_BYTES, Metadata};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,6 +40,7 @@ pub enum Format {
     Webp,
 }
 
+/// A crop in pixels from the top-left of the upright original.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
     pub x: u32,
@@ -88,18 +90,21 @@ impl Rect {
 pub struct Limits {
     pub max_width: u32,
     pub max_height: u32,
+    /// Inclusive limit on the encoded image, before Base64.
     pub max_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
+    /// Omit the region to prepare the entire image.
     pub region: Option<Rect>,
     pub limits: Limits,
 }
 
 #[derive(Clone, Copy)]
 struct Plan {
+    limits: Limits,
     passthrough: bool,
     width: u32,
     height: u32,
@@ -138,6 +143,7 @@ impl Metadata {
             }
         }
         Ok(Plan {
+            limits: request.limits,
             passthrough,
             width,
             height,
@@ -159,25 +165,18 @@ impl Metadata {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct PreparedImage<'a> {
-    #[serde(skip)]
-    pub bytes: Cow<'a, [u8]>,
-    #[serde(flatten)]
+/// Encoded image and the part of the upright original it represents.
+#[derive(Debug)]
+pub struct PreparedImage {
+    pub bytes: Vec<u8>,
     pub view: View,
 }
 
-impl PreparedImage<'_> {
-    /// Detach from the source. Only borrowed passthrough bytes need to be copied.
-    pub fn into_owned(self) -> PreparedImage<'static> {
-        PreparedImage {
-            bytes: Cow::Owned(self.bytes.into_owned()),
-            view: self.view,
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
+#[cfg_attr(
+    all(target_arch = "wasm32", feature = "benchmarks"),
+    derive(Deserialize)
+)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
     pub format: Format,
@@ -186,61 +185,14 @@ pub struct View {
     pub source_width: u32,
     pub source_height: u32,
     pub source_rect: Rect,
-    #[serde(skip)]
-    binary_len: usize,
-    // A different budget may allow a higher quality or larger image.
-    #[serde(skip)]
+    // Only the Wasm benchmark round-trips the view for reuse checks.
+    #[cfg(feature = "benchmarks")]
+    #[cfg_attr(not(target_arch = "wasm32"), serde(skip))]
     fallback_limits: Option<Limits>,
 }
 
-impl View {
-    pub fn to_original_region(&self, rect: Rect) -> Result<Rect> {
-        rect.validate(self.width, self.height)?;
-        let map = |start: u32, len: u32, src: u32, dst: u32| {
-            let first = start as u64 * src as u64 / dst as u64;
-            let end = ((start + len) as u64 * src as u64).div_ceil(dst as u64);
-            (first as u32, (end - first) as u32)
-        };
-        let src = self.source_rect;
-        let (x, width) = map(rect.x, rect.width, src.width, self.width);
-        let (y, height) = map(rect.y, rect.height, src.height, self.height);
-        Ok(Rect {
-            x: src.x + x,
-            y: src.y + y,
-            width,
-            height,
-        })
-    }
-
-    /// Versions identify the original content, not just the path.
-    pub fn compatible(
-        &self,
-        saved_version: &str,
-        current_version: &str,
-        request: &Request,
-    ) -> bool {
-        let rect = request
-            .region
-            .unwrap_or(Rect::full(self.source_width, self.source_height));
-        !saved_version.is_empty()
-            && saved_version == current_version
-            && self.source_rect == rect
-            && self.binary_len <= request.limits.max_bytes
-            && match self.fallback_limits {
-                Some(limits) => request.limits == limits,
-                None => (self.width, self.height) == rect.fit(&request.limits),
-            }
-    }
-}
-
 impl Metadata {
-    fn view(
-        &self,
-        plan: Plan,
-        format: Format,
-        binary_len: usize,
-        fallback_limits: Option<Limits>,
-    ) -> View {
+    fn view(&self, plan: Plan, format: Format) -> View {
         View {
             format,
             width: plan.width,
@@ -248,28 +200,33 @@ impl Metadata {
             source_width: self.width,
             source_height: self.height,
             source_rect: plan.source_rect,
-            binary_len,
-            fallback_limits,
+            // A different budget may allow a larger or higher-quality result.
+            #[cfg(feature = "benchmarks")]
+            fallback_limits: (!plan.passthrough
+                && (format == Format::Jpeg
+                    || (plan.width, plan.height) != plan.source_rect.fit(&plan.limits)))
+            .then_some(plan.limits),
         }
     }
 }
 
-#[derive(Debug)]
-pub struct Source<'a> {
-    metadata: Metadata,
-    bytes: Cow<'a, [u8]>,
-}
-
-pub fn from_bytes(bytes: &[u8]) -> Result<Source<'_>> {
-    let (metadata, len) = inspect::complete(bytes)?;
-    Ok(Source {
-        metadata,
-        bytes: Cow::Borrowed(&bytes[..len]),
-    })
+/// Prepare a still image or a crop in upright original pixels. The byte limit
+/// applies to the encoded output before Base64. Reuse the file buffer if it fits.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prepare(path: impl AsRef<std::path::Path>, request: &Request) -> Result<PreparedImage> {
+    let (meta, bytes) = read_image(path)?;
+    let plan = meta.plan(request, Some(bytes.len()))?;
+    if plan.passthrough {
+        return Ok(PreparedImage {
+            bytes,
+            view: meta.view(plan, meta.format),
+        });
+    }
+    codec::prepare(&meta, &bytes, plan)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open(path: impl AsRef<std::path::Path>) -> Result<Source<'static>> {
+fn read_image(path: impl AsRef<std::path::Path>) -> Result<(Metadata, Vec<u8>)> {
     use std::io::{self, Read};
 
     let mut options = std::fs::File::options();
@@ -294,52 +251,5 @@ pub fn open(path: impl AsRef<std::path::Path>) -> Result<Source<'static>> {
     file.read_exact(&mut bytes)?;
     let (metadata, len) = inspect::complete(&bytes)?;
     bytes.truncate(len);
-    Ok(Source {
-        metadata,
-        bytes: Cow::Owned(bytes),
-    })
-}
-
-impl Source<'_> {
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
-
-    pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'_>> {
-        let plan = self.metadata.plan(request, Some(self.bytes.len()))?;
-        if plan.passthrough {
-            return Ok(PreparedImage {
-                view: self
-                    .metadata
-                    .view(plan, self.metadata.format, self.bytes.len(), None),
-                bytes: Cow::Borrowed(&self.bytes),
-            });
-        }
-        codec::prepare(&self.metadata, &self.bytes, plan, request.limits)
-    }
-
-    pub fn decode(&self) -> Result<Decoded> {
-        codec::decode(&self.metadata, &self.bytes)
-    }
-}
-
-/// Original samples, in stored row order. This object owns no encoded input.
-pub struct Decoded {
-    metadata: Metadata,
-    pixels: Vec<u8>,
-}
-
-impl Decoded {
-    pub fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
-
-    pub fn prepare(&self, request: &Request) -> Result<PreparedImage<'static>> {
-        let plan = self.metadata.plan(request, None)?;
-        let mut render = render::Renderer::new(&self.metadata, plan);
-        for row in self.pixels.chunks_exact(self.metadata.stride()) {
-            render.push(row);
-        }
-        codec::encode(&self.metadata, render.finish(), plan, request.limits)
-    }
+    Ok((metadata, bytes))
 }

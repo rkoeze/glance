@@ -1,7 +1,6 @@
 import { Worker } from "node:worker_threads";
-import type { Request, View } from "./bindings.ts";
+import type { PreparedImage, Request } from "./bindings.ts";
 
-type Result = { bytes: Uint8Array; view: View };
 type Failure = { error: { code: string; message: string } };
 
 let worker: Worker | undefined;
@@ -9,7 +8,7 @@ let idle: NodeJS.Timeout | undefined;
 let queue = Promise.resolve();
 
 // One job at a time bounds peak memory. Reuse the Wasm instance, not its images.
-function run(path: string, request: Request, signal?: AbortSignal): Promise<Result> {
+function run(path: string, request: Request, signal?: AbortSignal): Promise<PreparedImage> {
   clearTimeout(idle);
   const current = worker ??= new Worker(new URL("./worker.ts", import.meta.url), { execArgv: [] });
   current.ref();
@@ -24,7 +23,7 @@ function run(path: string, request: Request, signal?: AbortSignal): Promise<Resu
       current.off("exit", exited);
       signal?.removeEventListener("abort", aborted);
     }
-    function done(result: Result | Failure) {
+    function done(result: PreparedImage | Failure) {
       cleanup();
       current.unref();
       idle = setTimeout(stop, 30_000).unref();
@@ -49,7 +48,7 @@ function run(path: string, request: Request, signal?: AbortSignal): Promise<Resu
 
 export function prepareImage(path: string, request: Request, signal?: AbortSignal) {
   // Cancelling a waiter settles its caller, not the queue slot behind the active job.
-  return new Promise<Result>((resolve, reject) => {
+  return new Promise<PreparedImage>((resolve, reject) => {
     signal?.throwIfAborted();
     const cancelQueued = () => reject(signal?.reason);
     signal?.addEventListener("abort", cancelQueued, { once: true });

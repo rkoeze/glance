@@ -1,6 +1,35 @@
-use glance::{Error, Format, Inspection, Limits, Rect, Request, from_bytes, inspect, open};
+#[cfg(feature = "benchmarks")]
+use glance::benchmark::{decode, to_original_region};
+use glance::{Error, Format, Limits, Rect, Request, prepare};
 use serde::Deserialize;
-use std::{borrow::Cow, io::Cursor};
+use std::{
+    fs::{self, File},
+    io::{Cursor, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+// Exercise the same path-based API for generated and malformed fixtures.
+struct TempImage(PathBuf);
+
+impl TempImage {
+    fn new(bytes: &[u8]) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "glance-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        File::create_new(&path).unwrap().write_all(bytes).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempImage {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
 
 fn image_request(w: u32, h: u32) -> Request {
     Request {
@@ -31,17 +60,17 @@ fn pixels(data: &[u8]) -> Vec<u8> {
 
 #[cfg(unix)]
 #[test]
-fn open_rejects_a_fifo_without_waiting_for_a_writer() {
+fn prepare_rejects_a_fifo_without_waiting_for_a_writer() {
     use std::{process, sync::mpsc, time::Duration};
 
     let path = std::env::temp_dir().join(format!("glance-{}.png", process::id()));
     let status = process::Command::new("mkfifo").arg(&path).status().unwrap();
     assert!(status.success());
 
-    // Bound the wait even if open() regresses to a blocking read.
+    // Bound the wait even if prepare() regresses to a blocking read.
     let (tx, rx) = mpsc::channel();
     let fifo = path.clone();
-    std::thread::spawn(move || tx.send(open(fifo)).unwrap());
+    std::thread::spawn(move || tx.send(prepare(fifo, &image_request(1, 1))).unwrap());
     let result = rx.recv_timeout(Duration::from_secs(3));
     std::fs::remove_file(path).unwrap();
     assert!(matches!(
@@ -51,36 +80,42 @@ fn open_rejects_a_fifo_without_waiting_for_a_writer() {
 }
 
 #[test]
+fn each_prepare_reopens_the_path_and_returns_independent_bytes() {
+    let png = include_bytes!("fixtures/exif-1.png");
+    let jpeg = include_bytes!("fixtures/baseline.jpg");
+    let input = TempImage::new(png);
+    let request = image_request(5, 3);
+    let first = prepare(&input.0, &request).unwrap();
+    fs::write(&input.0, jpeg).unwrap();
+    let second = prepare(&input.0, &request).unwrap();
+    drop(input);
+    assert_eq!(first.bytes, png);
+    assert_eq!(first.view.format, Format::Png);
+    assert_eq!(second.bytes, jpeg);
+    assert_eq!(second.view.format, Format::Jpeg);
+}
+
+#[test]
 fn boundaries() {
     let bytes = include_bytes!("fixtures/exif-1.png");
-    assert!(matches!(
-        inspect(&bytes[..24], bytes.len()).unwrap(),
-        Inspection::NeedMore(_)
-    ));
-    let source = from_bytes(bytes).unwrap();
+    let path = "tests/fixtures/exif-1.png";
     let mut req = image_request(5, 3);
     req.limits.max_bytes = bytes.len();
-    let image = source.prepare(&req).unwrap();
-    assert!(matches!(image.bytes, Cow::Borrowed(_)));
-    assert_eq!(image.bytes.as_ptr(), bytes.as_ptr());
-    let image = image.into_owned();
-    assert_eq!(image.bytes.as_ref(), bytes);
-    assert!(image.view.compatible("v1", "v1", &req));
+    assert_eq!(prepare(path, &req).unwrap().bytes, bytes);
     req.limits.max_width -= 1;
-    assert_eq!(source.prepare(&req).unwrap().view.width, 4);
+    assert_eq!(prepare(path, &req).unwrap().view.width, 4);
     req.limits.max_width += 1;
     req.limits.max_height -= 1;
-    assert_eq!(source.prepare(&req).unwrap().view.height, 2);
+    assert_eq!(prepare(path, &req).unwrap().view.height, 2);
     req.limits.max_height += 1;
     req.limits.max_bytes -= 1;
-    assert!(!image.view.compatible("v1", "v1", &req));
     // A full fast-PNG buffer must not prevent the smaller balanced encoding.
-    let smaller = source.prepare(&req).unwrap();
+    let smaller = prepare(path, &req).unwrap();
     assert!(smaller.bytes.len() <= req.limits.max_bytes);
     assert_eq!(pixels(&smaller.bytes), pixels(bytes));
     for max_bytes in [1, 56] {
         req.limits.max_bytes = max_bytes;
-        assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+        assert!(matches!(prepare(path, &req), Err(Error::Constraints(_))));
     }
     for (x, y, w, h) in [
         (u32::MAX, 0, 1, 1),
@@ -90,7 +125,7 @@ fn boundaries() {
     ] {
         req.region = Some(rect(x, y, w, h));
         assert!(matches!(
-            source.prepare(&req),
+            prepare(path, &req),
             Err(Error::InvalidRegion {
                 width: 5,
                 height: 3
@@ -102,6 +137,7 @@ fn boundaries() {
 #[derive(Deserialize)]
 struct Case {
     file: String,
+    #[cfg(feature = "benchmarks")]
     orientation: u8,
     width: u32,
     height: u32,
@@ -109,28 +145,46 @@ struct Case {
 }
 
 #[test]
-fn still_formats_upright_crops_and_retained_pixels() {
+fn still_formats_and_upright_crops() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("fixtures/cases.json")).unwrap();
     for case in cases {
-        let src = open(format!("tests/fixtures/{}", case.file)).unwrap();
-        let meta = src.metadata();
-        assert_eq!(
-            (meta.width, meta.height, meta.orientation),
-            (case.width, case.height, case.orientation)
-        );
-        let decoded = src.decode().unwrap();
+        let path = format!("tests/fixtures/{}", case.file);
         let mut req = image_request(20, 20);
-        // Only PNG fits these tiny fixtures in 256 bytes, so we can compare exact samples.
         req.limits.max_bytes = 256;
-        let all = pixels(&decoded.prepare(&req).unwrap().bytes);
+        let whole = prepare(&path, &req).unwrap();
+        assert_eq!(
+            (whole.view.width, whole.view.height),
+            (case.width, case.height)
+        );
+        // The tiny upright WebP fits as-is; rendered images need PNG to fit 256 bytes.
+        let all = if whole.view.format == Format::Webp {
+            let mut decoder = image_webp::WebPDecoder::new(Cursor::new(whole.bytes)).unwrap();
+            let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+            decoder.read_image(&mut pixels).unwrap();
+            pixels
+        } else {
+            pixels(&whole.bytes)
+        };
+        #[cfg(feature = "benchmarks")]
+        let decoded = {
+            use glance::benchmark::{Inspection, inspect};
+            let bytes = fs::read(&path).unwrap();
+            let Inspection::Ready(meta) = inspect(&bytes, bytes.len()).unwrap() else {
+                panic!("incomplete fixture");
+            };
+            assert_eq!(meta.orientation, case.orientation);
+            let decoded = decode(&path).unwrap();
+            assert_eq!(pixels(&decoded.prepare(&req).unwrap().bytes), all);
+            decoded
+        };
         if let Some(red) = &case.red {
             assert_eq!(all.iter().step_by(3).copied().collect::<Vec<_>>(), *red);
         }
         for x in 0..3 {
             req.region = Some(rect(x, 1, 1, 2));
-            let crop = src.prepare(&req).unwrap();
-            let retained = decoded.prepare(&req).unwrap();
-            assert_eq!(crop.bytes, retained.bytes);
+            let crop = prepare(&path, &req).unwrap();
+            #[cfg(feature = "benchmarks")]
+            assert_eq!(crop.bytes, decoded.prepare(&req).unwrap().bytes);
             let expected: Vec<u8> = (1..=2)
                 .flat_map(|y| {
                     let i = (y * case.width + x) as usize * 3;
@@ -144,51 +198,53 @@ fn still_formats_upright_crops_and_retained_pixels() {
 }
 
 #[test]
-fn zoom_and_reuse() {
-    let src = open("tests/fixtures/screen.png").unwrap();
+fn overview_and_crop_use_the_upright_original() {
+    let path = "tests/fixtures/screen.png";
     let mut req = image_request(1280, 720);
-    let overview = src.prepare(&req).unwrap().view;
-    let panel = rect(400, 100, 240, 160);
-    let region = overview.to_original_region(panel).unwrap();
-    assert_eq!(region, rect(1200, 300, 720, 480));
-    assert!(overview.compatible("v1", "v1", &req));
-    assert!(!overview.compatible("v1", "v2", &req));
-    assert!(!overview.compatible("v1", "v1", &image_request(2000, 2000)));
+    let overview = prepare(path, &req).unwrap();
+    let region = rect(1200, 300, 720, 480);
+    assert_eq!((overview.view.width, overview.view.height), (1280, 720));
     req.region = Some(region);
-    assert!(!overview.compatible("v1", "v1", &req));
-    let crop = src.prepare(&req).unwrap();
+    let crop = prepare(path, &req).unwrap();
+    assert_eq!(crop.view.source_rect, region);
     let expected = pixels(&std::fs::read("tests/fixtures/screen.png").unwrap());
     for (y, row) in pixels(&crop.bytes).chunks_exact(720 * 3).enumerate() {
         let i = ((300 + y) * 3840 + 1200) * 3;
         assert_eq!(row, &expected[i..i + row.len()]);
     }
-    req.limits.max_width = 301;
-    let reduced = src.prepare(&req).unwrap().view;
-    assert_eq!(
-        reduced.to_original_region(rect(1, 1, 1, 1)).unwrap(),
-        rect(1202, 302, 3, 3)
-    );
+    #[cfg(feature = "benchmarks")]
+    {
+        assert_eq!(
+            to_original_region(&overview.view, rect(400, 100, 240, 160)).unwrap(),
+            region
+        );
+        req.limits.max_width = 301;
+        let reduced = prepare(path, &req).unwrap().view;
+        assert_eq!(
+            to_original_region(&reduced, rect(1, 1, 1, 1)).unwrap(),
+            rect(1202, 302, 3, 3)
+        );
+    }
 }
 
 #[test]
 fn fractional_area_depth_transparency_and_format_selection() {
-    let alpha = open("tests/fixtures/alpha.png").unwrap();
+    let alpha = "tests/fixtures/alpha.png";
     let mut req = image_request(2, 1);
     assert_eq!(
-        pixels(&alpha.prepare(&req).unwrap().bytes),
+        pixels(&prepare(alpha, &req).unwrap().bytes),
         [0, 0, 255, 85, 0, 170, 85, 255]
     );
-    let gray = open("tests/fixtures/gray16.png").unwrap();
-    assert_eq!(pixels(&gray.prepare(&req).unwrap().bytes), [0, 86, 171, 0]);
-    let interlaced = open("tests/fixtures/interlaced.png").unwrap();
-    assert_eq!(interlaced.metadata().interlaced, Some(true));
-    assert_eq!(pixels(&interlaced.prepare(&req).unwrap().bytes), [7, 9]);
-    let webp = open("tests/fixtures/grid.webp").unwrap();
+    let gray = "tests/fixtures/gray16.png";
+    assert_eq!(pixels(&prepare(gray, &req).unwrap().bytes), [0, 86, 171, 0]);
+    let interlaced = "tests/fixtures/interlaced.png";
+    assert_eq!(pixels(&prepare(interlaced, &req).unwrap().bytes), [7, 9]);
+    let webp = "tests/fixtures/grid.webp";
     req = image_request(5, 3);
-    let image = webp.prepare(&req).unwrap();
-    assert!(matches!(image.bytes, Cow::Borrowed(_)));
+    let image = prepare(webp, &req).unwrap();
+    assert_eq!(image.bytes, fs::read(webp).unwrap());
     req.limits.max_width = 4;
-    assert_eq!(webp.prepare(&req).unwrap().view.format, Format::Png);
+    assert_eq!(prepare(webp, &req).unwrap().view.format, Format::Png);
 }
 
 #[test]
@@ -203,13 +259,14 @@ fn jpeg_overviews_use_reduced_idct_but_crops_use_the_original() {
         encoder
             .encode(&rgb, 32, 16, jpeg_encoder::ColorType::Rgb)
             .unwrap();
-        let source = from_bytes(&jpeg).unwrap();
-        let original = source.decode().unwrap();
+        let input = TempImage::new(&jpeg);
+        #[cfg(feature = "benchmarks")]
+        let original = decode(&input.0).unwrap();
 
         for (n, scale) in [(1, Eighth), (2, Quarter), (3, ThreeEighths), (4, Half)] {
             let mut req = image_request(n * 4, n * 2);
             req.limits.max_bytes = 580; // Inspect the rendered samples via PNG.
-            let overview = source.prepare(&req).unwrap();
+            let overview = prepare(&input.0, &req).unwrap();
             let mut decoder = JpegDecoder::new(ZCursor::new(&jpeg));
             let mut expected = vec![0; (n * 4 * n * 2 * 3) as usize];
             decoder.decode_scaled_into(scale, &mut expected).unwrap();
@@ -220,13 +277,16 @@ fn jpeg_overviews_use_reduced_idct_but_crops_use_the_original() {
             );
             assert_eq!((overview.view.width, overview.view.height), (n * 4, n * 2));
 
-            let region = overview
-                .view
-                .to_original_region(rect(n, n, 2 * n, n))
-                .unwrap();
-            assert_eq!(region, rect(8, 8, 16, 8));
+            let region = rect(8, 8, 16, 8);
+            #[cfg(feature = "benchmarks")]
+            assert_eq!(
+                to_original_region(&overview.view, rect(n, n, 2 * n, n)).unwrap(),
+                region
+            );
             req.region = Some(region);
-            let crop = source.prepare(&req).unwrap();
+            let crop = prepare(&input.0, &req).unwrap();
+            assert_eq!(crop.view.source_rect, region);
+            #[cfg(feature = "benchmarks")]
             assert_eq!(crop.bytes, original.prepare(&req).unwrap().bytes);
         }
     }
@@ -268,10 +328,10 @@ fn reduced_jpeg_weights_partial_edge_blocks_before_rotation() {
             expected.push(((sum + 76) / 153) as u8);
         }
     }
-    let source = from_bytes(&jpeg).unwrap();
+    let input = TempImage::new(&jpeg);
     let mut request = image_request(2, 2);
     request.limits.max_bytes = 256;
-    let overview = source.prepare(&request).unwrap();
+    let overview = prepare(&input.0, &request).unwrap();
     assert_eq!(
         (overview.view.source_width, overview.view.source_height),
         (9, 17)
@@ -292,17 +352,19 @@ fn opaque_crops_drop_only_the_alpha_samples_at_full_precision() {
         .unwrap()
         .write_image_data(&samples)
         .unwrap();
-    let source = from_bytes(&png).unwrap();
-    let decoded = source.decode().unwrap();
+    let input = TempImage::new(&png);
     let mut req = image_request(3, 1);
-    assert_eq!(source.prepare(&req).unwrap().bytes.as_ref(), png);
-    assert_eq!(pixels(&decoded.prepare(&req).unwrap().bytes), samples);
+    assert_eq!(prepare(&input.0, &req).unwrap().bytes, png);
     req.region = Some(rect(0, 0, 2, 1));
-    let crop = source.prepare(&req).unwrap();
+    let crop = prepare(&input.0, &req).unwrap();
     assert_eq!(pixels(&crop.bytes), [1, 2, 3, 4]);
-    assert_eq!(crop.bytes, decoded.prepare(&req).unwrap().bytes);
-    assert_eq!(source.metadata().alpha, Some(true));
-    assert_eq!(decoded.metadata().alpha, Some(true));
+    #[cfg(feature = "benchmarks")]
+    {
+        let decoded = decode(&input.0).unwrap();
+        assert_eq!(crop.bytes, decoded.prepare(&req).unwrap().bytes);
+        req.region = None;
+        assert_eq!(pixels(&decoded.prepare(&req).unwrap().bytes), samples);
+    }
 }
 
 #[test]
@@ -318,57 +380,73 @@ fn tight_budgets_trigger_automatic_jpeg_retries_then_downscaling() {
         .unwrap()
         .write_image_data(&pixels)
         .unwrap();
-    let source = from_bytes(&input).unwrap();
+    let file = TempImage::new(&input);
     let mut req: Request =
         serde_json::from_str(r#"{"limits":{"maxWidth":63,"maxHeight":64,"maxBytes":3000}}"#)
             .unwrap();
-    let first = source.prepare(&req).unwrap();
+    let first = prepare(&file.0, &req).unwrap();
     assert_eq!(first.view.format, Format::Jpeg);
     assert_eq!((first.view.width, first.view.height), (63, 63));
     req.limits.max_bytes = first.bytes.len() - 1;
-    let retry = source.prepare(&req).unwrap();
+    let retry = prepare(&file.0, &req).unwrap();
     assert_eq!(retry.view.format, Format::Jpeg);
     assert_eq!((retry.view.width, retry.view.height), (63, 63));
     assert!(retry.bytes.len() <= req.limits.max_bytes);
-    assert!(retry.view.compatible("v1", "v1", &req));
-    req.limits.max_bytes = 3000;
-    assert!(!retry.view.compatible("v1", "v1", &req));
-
     req.limits.max_bytes = 1000;
-    let small = source.prepare(&req).unwrap();
+    let small = prepare(&file.0, &req).unwrap();
     assert!(small.bytes.len() <= req.limits.max_bytes);
     assert!(small.view.width < 63);
     assert_eq!(small.view.width, small.view.height);
     assert_eq!(small.view.source_rect.width, 64);
-    assert_eq!(
-        source.decode().unwrap().prepare(&req).unwrap().bytes,
-        small.bytes
-    );
-    assert!(small.view.compatible("v1", "v1", &req));
-    req.limits.max_bytes = 3000;
-    assert!(!small.view.compatible("v1", "v1", &req));
+    #[cfg(feature = "benchmarks")]
+    {
+        use glance::benchmark::compatible;
+        assert_eq!(
+            decode(&file.0).unwrap().prepare(&req).unwrap().bytes,
+            small.bytes
+        );
+        for (image, budget) in [(&retry, first.bytes.len() - 1), (&small, 1000)] {
+            req.limits.max_bytes = budget;
+            assert!(compatible(&image.view, image.bytes.len(), "v1", "v1", &req));
+            req.limits.max_bytes = 3000;
+            assert!(!compatible(
+                &image.view,
+                image.bytes.len(),
+                "v1",
+                "v1",
+                &req
+            ));
+        }
+    }
     req.limits.max_bytes = 60; // Above the header check, but cannot fit even 1 × 1.
-    assert!(matches!(source.prepare(&req), Err(Error::Constraints(_))));
+    assert!(matches!(prepare(&file.0, &req), Err(Error::Constraints(_))));
 }
 
 #[test]
 fn downscaled_overview_maps_back_to_upright_original_pixels() {
-    let source = open("tests/fixtures/exif-6.png").unwrap();
-    let direct = source.prepare(&image_request(2, 3)).unwrap();
+    let path = "tests/fixtures/exif-6.png";
+    let direct = prepare(path, &image_request(2, 3)).unwrap();
     let mut req = image_request(3, 5);
     req.limits.max_bytes = 103; // Balanced PNG fits at 2 × 3, not at 3 × 5.
-    let smaller = source.prepare(&req).unwrap();
+    let smaller = prepare(path, &req).unwrap();
     assert_eq!((smaller.view.width, smaller.view.height), (2, 3));
     assert_eq!(pixels(&smaller.bytes), pixels(&direct.bytes));
 
     // One overview pixel covers six original pixels, not one averaged sample.
-    let region = smaller.view.to_original_region(rect(1, 1, 1, 1)).unwrap();
-    let crop = source
-        .prepare(&Request {
+    let region = rect(1, 1, 2, 3);
+    #[cfg(feature = "benchmarks")]
+    assert_eq!(
+        to_original_region(&smaller.view, rect(1, 1, 1, 1)).unwrap(),
+        region
+    );
+    let crop = prepare(
+        path,
+        &Request {
             region: Some(region),
             ..req
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(crop.view.format, Format::Png);
     assert_eq!((crop.view.width, crop.view.height), (2, 3));
     let red: Vec<_> = pixels(&crop.bytes).into_iter().step_by(3).collect();
@@ -393,17 +471,20 @@ fn jpeg_trailers_do_not_count_toward_the_output_budget() {
         b"extra\xff\xd9data",
     ] {
         let file = [jpeg.as_slice(), trailer].concat();
-        let source = from_bytes(&file).unwrap();
-        assert_eq!(source.metadata().encoded_len, file.len());
-        let image = source.prepare(&req).unwrap();
-        assert!(matches!(image.bytes, Cow::Borrowed(_)));
-        assert_eq!(image.bytes.as_ptr(), file.as_ptr());
-        assert_eq!(image.bytes.as_ref(), jpeg);
-        assert!(image.view.compatible("v1", "v1", &req));
+        let input = TempImage::new(&file);
+        let image = prepare(&input.0, &req).unwrap();
+        assert_eq!(image.bytes, jpeg);
         let mut tighter = req.clone();
         tighter.limits.max_bytes -= 1;
-        assert!(!image.view.compatible("v1", "v1", &tighter));
-        let reencoded = source.prepare(&tighter).unwrap();
+        #[cfg(feature = "benchmarks")]
+        {
+            use glance::benchmark::compatible;
+            let len = image.bytes.len();
+            assert!(compatible(&image.view, len, "v1", "v1", &req));
+            assert!(!compatible(&image.view, len, "v1", "v2", &req));
+            assert!(!compatible(&image.view, len, "v1", "v1", &tighter));
+        }
+        let reencoded = prepare(&input.0, &tighter).unwrap();
         assert_eq!(reencoded.view.format, Format::Jpeg);
         assert!(reencoded.bytes.len() <= tighter.limits.max_bytes);
     }
@@ -413,15 +494,16 @@ fn jpeg_trailers_do_not_count_toward_the_output_budget() {
 fn jpeg_trailers_preserve_progressive_scans() {
     let jpeg = include_bytes!("fixtures/progressive.jpg");
     let file = [jpeg.as_slice(), &[0; 8192]].concat();
-    let source = from_bytes(&file).unwrap();
+    let input = TempImage::new(&file);
     let req = image_request(2, 2);
-    let original = from_bytes(jpeg).unwrap();
-    let expected = original.prepare(&req).unwrap();
+    let expected = prepare("tests/fixtures/progressive.jpg", &req).unwrap();
     assert_eq!(expected.view.format, Format::Jpeg);
-    assert_eq!(source.prepare(&req).unwrap().bytes, expected.bytes);
-    let decoded = source.decode().unwrap();
-    assert_eq!(decoded.metadata().encoded_len, file.len());
-    assert_eq!(decoded.prepare(&req).unwrap().bytes, expected.bytes);
+    assert_eq!(prepare(&input.0, &req).unwrap().bytes, expected.bytes);
+    #[cfg(feature = "benchmarks")]
+    assert_eq!(
+        decode(&input.0).unwrap().prepare(&req).unwrap().bytes,
+        expected.bytes
+    );
 }
 
 #[test]
@@ -437,7 +519,11 @@ fn jpeg_requires_the_primary_image_end_marker() {
         b"\xff\xfe\xff\xff\xff\xd9\0", // Truncated segment.
     ] {
         let file = [truncated, suffix].concat();
-        assert!(matches!(from_bytes(&file), Err(Error::Corrupt)));
+        let input = TempImage::new(&file);
+        assert!(matches!(
+            prepare(&input.0, &image_request(5, 3)),
+            Err(Error::Corrupt)
+        ));
     }
 }
 
@@ -454,50 +540,66 @@ fn large_jpeg_requires_a_streamable_scan_and_a_bounded_output() {
     }
     let mut baseline = include_bytes!("fixtures/baseline.jpg").to_vec();
     resize_header(&mut baseline, 12901, 22870);
-    let source = from_bytes(&baseline).unwrap();
-    assert!(matches!(source.decode(), Err(Error::Resource(_))));
+    let input = TempImage::new(&baseline);
+    #[cfg(feature = "benchmarks")]
+    assert!(matches!(decode(&input.0), Err(Error::Resource(_))));
     assert!(matches!(
-        source.prepare(&image_request(10000, 10000)),
+        prepare(&input.0, &image_request(10000, 10000)),
         Err(Error::Resource(_))
     ));
 
+    let check = |data: &[u8]| {
+        let input = TempImage::new(data);
+        assert!(matches!(
+            prepare(&input.0, &image_request(2000, 2000)),
+            Err(Error::Resource(_))
+        ));
+    };
     let mut progressive = include_bytes!("fixtures/progressive.jpg").to_vec();
     resize_header(&mut progressive, 12901, 22870);
-    assert!(matches!(from_bytes(&progressive), Err(Error::Resource(_))));
+    check(&progressive);
 
     // A baseline frame can still have one scan per component. It needs buffering.
     let mut split = baseline.clone();
     let sos = split.windows(2).position(|p| p == [0xff, 0xda]).unwrap();
     split.splice(sos + 2..sos + 11, [0, 8, 1, 1, 0]);
-    assert!(matches!(from_bytes(&split), Err(Error::Resource(_))));
+    check(&split);
     resize_header(&mut split, 9000, 9000);
-    let source = from_bytes(&split).unwrap();
-    assert!(matches!(
-        source.prepare(&image_request(2000, 2000)),
-        Err(Error::Resource(_))
-    ));
-
+    check(&split);
     resize_header(&mut baseline, 15001, 20000);
-    assert!(matches!(from_bytes(&baseline), Err(Error::Resource(_))));
+    check(&baseline);
 }
 
 #[test]
 fn malformed_animated_and_resource_errors() {
+    let request = image_request(5, 3);
     for path in ["animated.webp", "animated.png"] {
         assert!(matches!(
-            open(format!("tests/fixtures/{path}")),
+            prepare(format!("tests/fixtures/{path}"), &request),
             Err(Error::Unsupported)
         ));
     }
     let mut bytes = include_bytes!("fixtures/exif-1.png").to_vec();
+    let truncated = TempImage::new(&bytes[..bytes.len() - 1]);
     assert!(matches!(
-        from_bytes(&bytes[..bytes.len() - 1]),
+        prepare(&truncated.0, &request),
         Err(Error::Corrupt)
     ));
+    let oversized = TempImage::new(&[]);
+    File::options()
+        .write(true)
+        .open(&oversized.0)
+        .unwrap()
+        .set_len((128 << 20) + 1)
+        .unwrap();
     assert!(matches!(
-        inspect(&bytes, glance::MAX_FILE_BYTES + 1),
+        prepare(&oversized.0, &request),
         Err(Error::Resource(_))
     ));
     bytes[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
-    assert!(matches!(from_bytes(&bytes), Err(Error::Resource(_))));
+    let huge = TempImage::new(&bytes);
+    assert!(matches!(
+        prepare(&huge.0, &request),
+        Err(Error::Resource(_))
+    ));
 }

@@ -1,26 +1,25 @@
 #![cfg(feature = "metrics")]
-use glance::{Format, Limits, Rect, Request, metrics::counts, open};
+use glance::{Format, Limits, Rect, Request, benchmark::decode, metrics::counts, prepare};
 
 #[test]
 fn work_counts_for_passthrough_retained_crops_and_retries() {
     let start = counts();
-    let source = open("tests/fixtures/screen.png").unwrap();
-    let metadata = source.metadata();
+    let path = "tests/fixtures/screen.png";
     let mut request = Request {
         region: None,
         limits: Limits {
-            max_width: metadata.width,
-            max_height: metadata.height,
-            max_bytes: metadata.encoded_len,
+            max_width: 3840,
+            max_height: 2160,
+            max_bytes: std::fs::metadata(path).unwrap().len() as usize,
         },
     };
-    source.prepare(&request).unwrap();
+    prepare(path, &request).unwrap();
     let passthrough = counts();
     assert_eq!(passthrough.decodes, start.decodes);
     assert_eq!(passthrough.source_rasters, start.source_rasters);
     assert_eq!(passthrough.encode_attempts, start.encode_attempts);
 
-    let decoded = source.decode().unwrap();
+    let decoded = decode(path).unwrap();
     for x in [0, 1200, 2400] {
         request.region = Some(Rect {
             x,
@@ -35,7 +34,7 @@ fn work_counts_for_passthrough_retained_crops_and_retries() {
     assert_eq!(crops.source_rasters - passthrough.source_rasters, 1);
     assert_eq!(crops.encode_attempts - passthrough.encode_attempts, 3);
 
-    let jpeg = open("tests/fixtures/baseline.jpg").unwrap();
+    let jpeg = "tests/fixtures/baseline.jpg";
     request.region = Some(Rect {
         x: 1,
         y: 0,
@@ -43,13 +42,13 @@ fn work_counts_for_passthrough_retained_crops_and_retries() {
         height: 2,
     });
     let before = counts();
-    assert_eq!(jpeg.prepare(&request).unwrap().view.format, Format::Jpeg);
+    assert_eq!(prepare(jpeg, &request).unwrap().view.format, Format::Jpeg);
     assert_eq!(counts().encode_attempts - before.encode_attempts, 1);
 
     // All four JPEG qualities exceed this budget. PNG fits without shrinking.
     request.limits.max_bytes = 256;
     let before = counts();
-    let crop = jpeg.prepare(&request).unwrap();
+    let crop = prepare(jpeg, &request).unwrap();
     assert_eq!(crop.view.format, Format::Png);
     assert_eq!((crop.view.width, crop.view.height), (3, 2));
     assert_eq!(counts().encode_attempts - before.encode_attempts, 5);

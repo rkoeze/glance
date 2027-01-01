@@ -1,5 +1,9 @@
 //! One standalone benchmark job, driven by pi_benchmarks/scripts/glance-v1/run.py.
-use glance::{Error, Inspection, Metadata, PreparedImage, Rect, Request, inspect, open};
+use glance::{
+    Error, PreparedImage, Rect, Request,
+    benchmark::{Inspection, Metadata, compatible, decode, inspect, to_original_region},
+    prepare,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{fs, hint::black_box, io::Read, path::PathBuf, time::Instant};
@@ -44,11 +48,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = &job.paths[0];
     let mode = job.mode.as_str();
     let retained = (mode == "query").then(|| headers(&job).unwrap().0);
-    let decoded = (mode == "crops").then(|| open(path).unwrap().decode().unwrap());
-    let original = (mode == "reuse").then(|| open(path).unwrap());
-    let saved = original
-        .as_ref()
-        .map(|s| s.prepare(&job.requests[0]).unwrap());
+    let decoded = (mode == "crops").then(|| decode(path)).transpose()?;
+    let saved = (mode == "reuse")
+        .then(|| prepare(path, &job.requests[0]))
+        .transpose()?;
+    let file_len = fs::metadata(path)?.len() as usize;
     let mut samples = Vec::with_capacity(job.iterations);
     let mut views = Vec::new();
     let mut error = None;
@@ -58,13 +62,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut images = Vec::with_capacity(job.requests.len());
         #[cfg(feature = "metrics")]
         let before = glance::metrics::counts();
-        let source;
         let start = Instant::now();
         match mode {
             "prepare" => {
-                source = open(path)?;
-                bytes_read = source.metadata().encoded_len;
-                match source.prepare(&job.requests[0]) {
+                bytes_read = file_len;
+                match prepare(path, &job.requests[0]) {
                     Ok(image) => images.push(image),
                     Err(Error::Constraints(_)) => error = Some("Constraints"),
                     Err(e) => return Err(e.into()),
@@ -87,10 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .sum();
             }
             "decode" => {
-                source = open(path)?;
-                bytes_read = source.metadata().encoded_len;
-                let pixels = source.decode()?;
-                black_box(&pixels);
+                bytes_read = file_len;
+                black_box(decode(path)?);
             }
             "crops" => {
                 for request in &job.requests {
@@ -99,12 +99,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "reuse" => {
                 let image = saved.as_ref().unwrap();
-                assert!(
-                    image
-                        .view
-                        .compatible(black_box("v1"), black_box("v1"), &job.requests[0])
-                );
-                black_box(image.bytes.as_ref());
+                assert!(compatible(
+                    &image.view,
+                    image.bytes.len(),
+                    black_box("v1"),
+                    black_box("v1"),
+                    &job.requests[0],
+                ));
+                black_box(image.bytes.as_slice());
             }
             _ => panic!("unknown mode"),
         }
@@ -119,7 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut output_lengths = Vec::new();
             let mut save = |image: &PreparedImage| -> glance::Result<()> {
                 if let Some(rect) = job.selection {
-                    mapped = Some(image.view.to_original_region(rect)?);
+                    mapped = Some(to_original_region(&image.view, rect)?);
                 }
                 if job.iterations != 0 {
                     fs::write(job.directory.join(views.len().to_string()), &image.bytes)?;

@@ -16,6 +16,7 @@ jobs:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
       - run: cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --release --locked
       - run: cargo test --release --locked --features metrics
       - run: cargo install wasm-bindgen-cli --locked --version 0.2.130
       - name: Verify the shipped Wasm and bindings match the Rust source

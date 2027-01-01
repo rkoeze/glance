@@ -1,5 +1,11 @@
-import { createBindings } from "./internal.ts";
-import { inspect } from "./pkg/glance.js";
+import { withHeader } from "./internal.ts";
+import { inspect, type PreparedImage, type Request } from "./pkg/glance.js";
 
-export type { Format, Region, Request, Source, View } from "./internal.ts";
-export const { fromBytes, inspectFile, withSource } = createBindings(inspect);
+export type { PreparedImage, Region, Request, View } from "./pkg/glance.js";
+
+export function prepare(path: string, request: Request): PreparedImage {
+  return withHeader(path, inspect, (header, read) => {
+    header.validate(request);
+    return header.prepare(read(), request);
+  });
+}

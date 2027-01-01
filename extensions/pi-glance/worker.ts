@@ -1,25 +1,11 @@
 import { parentPort } from "node:worker_threads";
-import { withSource, type Request, type View } from "./bindings.ts";
+import { prepare, type Request } from "./bindings.ts";
 
 const port = parentPort!;
 port.on("message", ({ path, request }: { path: string; request: Request }) => {
   try {
-    const { bytes, view } = withSource(path, request, source => {
-      let image;
-      try {
-        image = source.prepare(request);
-        return { bytes: image.bytes, view: image.info() as View };
-      } catch (error) {
-        if (error instanceof Error && error.name === "Constraints") {
-          const { width, height } = source.metadata();
-          error.message = `Original ${width} × ${height}. ${error.message}. Try a smaller region.`;
-        }
-        throw error;
-      } finally {
-        image?.free();
-      }
-    });
-    port.postMessage({ bytes, view }, [bytes.buffer as ArrayBuffer]);
+    const image = prepare(path, request);
+    port.postMessage(image, [image.bytes.buffer as ArrayBuffer]);
   } catch (e) {
     const error = e as Error;
     port.postMessage({ error: { code: error.name, message: error.message } });

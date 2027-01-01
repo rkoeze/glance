@@ -2,37 +2,6 @@
 import { readFileSync } from 'node:fs';
 
 
-export class Decoded {
-    static __wrap(ptr) {
-        const obj = Object.create(Decoded.prototype);
-        obj.__wbg_ptr = ptr;
-        DecodedFinalization.register(obj, obj.__wbg_ptr, obj);
-        return obj;
-    }
-    __destroy_into_raw() {
-        const ptr = this.__wbg_ptr;
-        this.__wbg_ptr = 0;
-        DecodedFinalization.unregister(this);
-        return ptr;
-    }
-    free() {
-        const ptr = this.__destroy_into_raw();
-        wasm.__wbg_decoded_free(ptr, 0);
-    }
-    /**
-     * @param {any} value
-     * @returns {Prepared}
-     */
-    prepare(value) {
-        const ret = wasm.decoded_prepare(this.__wbg_ptr, value);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return Prepared.__wrap(ret[0]);
-    }
-}
-if (Symbol.dispose) Decoded.prototype[Symbol.dispose] = Decoded.prototype.free;
-
 export class Header {
     static __wrap(ptr) {
         const obj = Object.create(Header.prototype);
@@ -51,27 +20,6 @@ export class Header {
         wasm.__wbg_header_free(ptr, 0);
     }
     /**
-     * @param {Uint8Array} bytes
-     * @returns {Decoded}
-     */
-    decode(bytes) {
-        const ret = wasm.header_decode(this.__wbg_ptr, bytes);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return Decoded.__wrap(ret[0]);
-    }
-    /**
-     * @returns {any}
-     */
-    metadata() {
-        const ret = wasm.header_metadata(this.__wbg_ptr);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
      * @returns {number}
      */
     get needed() {
@@ -80,18 +28,18 @@ export class Header {
     }
     /**
      * @param {Uint8Array} bytes
-     * @param {any} value
-     * @returns {Prepared}
+     * @param {Request} value
+     * @returns {PreparedImage}
      */
     prepare(bytes, value) {
         const ret = wasm.header_prepare(this.__wbg_ptr, bytes, value);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
-        return Prepared.__wrap(ret[0]);
+        return takeFromExternrefTable0(ret[0]);
     }
     /**
-     * @param {any} value
+     * @param {Request} value
      */
     validate(value) {
         const ret = wasm.header_validate(this.__wbg_ptr, value);
@@ -101,78 +49,6 @@ export class Header {
     }
 }
 if (Symbol.dispose) Header.prototype[Symbol.dispose] = Header.prototype.free;
-
-export class Prepared {
-    static __wrap(ptr) {
-        const obj = Object.create(Prepared.prototype);
-        obj.__wbg_ptr = ptr;
-        PreparedFinalization.register(obj, obj.__wbg_ptr, obj);
-        return obj;
-    }
-    __destroy_into_raw() {
-        const ptr = this.__wbg_ptr;
-        this.__wbg_ptr = 0;
-        PreparedFinalization.unregister(this);
-        return ptr;
-    }
-    free() {
-        const ptr = this.__destroy_into_raw();
-        wasm.__wbg_prepared_free(ptr, 0);
-    }
-    /**
-     * @returns {Uint8Array}
-     */
-    get bytes() {
-        const ret = wasm.prepared_bytes(this.__wbg_ptr);
-        return ret;
-    }
-    /**
-     * @param {string} saved
-     * @param {string} current
-     * @param {any} value
-     * @returns {boolean}
-     */
-    compatible(saved, current, value) {
-        let ptr0, len0, ptr1, len1;
-        try {
-            ptr0 = passStringToWasm0(saved, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len0 = WASM_VECTOR_LEN;
-            ptr1 = passStringToWasm0(current, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-            if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
-            if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
-            throw e;
-        }
-        const ret = wasm.prepared_compatible(this.__wbg_ptr, ptr0, len0, ptr1, len1, value);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return ret[0] !== 0;
-    }
-    /**
-     * @returns {any}
-     */
-    info() {
-        const ret = wasm.prepared_info(this.__wbg_ptr);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-    /**
-     * @param {any} rect
-     * @returns {any}
-     */
-    toOriginalRegion(rect) {
-        const ret = wasm.prepared_toOriginalRegion(this.__wbg_ptr, rect);
-        if (ret[2]) {
-            throw takeFromExternrefTable0(ret[1]);
-        }
-        return takeFromExternrefTable0(ret[0]);
-    }
-}
-if (Symbol.dispose) Prepared.prototype[Symbol.dispose] = Prepared.prototype.free;
 
 /**
  * @param {Uint8Array | number[]} prefix
@@ -355,15 +231,9 @@ function __wbg_get_imports() {
     };
 }
 
-const DecodedFinalization = (typeof FinalizationRegistry === 'undefined')
-    ? { register: () => {}, unregister: () => {} }
-    : new FinalizationRegistry(ptr => wasm.__wbg_decoded_free(ptr, 1));
 const HeaderFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_header_free(ptr, 1));
-const PreparedFinalization = (typeof FinalizationRegistry === 'undefined')
-    ? { register: () => {}, unregister: () => {} }
-    : new FinalizationRegistry(ptr => wasm.__wbg_prepared_free(ptr, 1));
 
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();

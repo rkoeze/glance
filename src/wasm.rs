@@ -1,23 +1,33 @@
 //! Host buffers stay in JS unless pixel work or a JPEG trailer scan needs the full input.
-use crate::{Error, Inspection, Metadata, PreparedImage, Request, View, codec};
+use crate::{
+    Error, Metadata, PreparedImage, Request, View, codec,
+    inspect::{self, Inspection},
+};
 use js_sys::Uint8Array;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 type JsResult<T> = Result<T, JsValue>;
 
+#[wasm_bindgen(typescript_custom_section)]
+const TYPES: &str = include_str!("../extensions/pi-glance/types.d.ts");
+
+fn js_error(error: &Error, message: &str) -> JsValue {
+    let js = js_sys::Error::new(message);
+    js.set_name(match error {
+        Error::Unsupported => "Unsupported",
+        Error::Corrupt => "Corrupt",
+        Error::Resource(_) => "Resource",
+        Error::InvalidRegion { .. } => "InvalidRegion",
+        Error::Constraints(_) => "Constraints",
+        Error::Io(_) => "Io",
+    });
+    js.into()
+}
+
 impl From<Error> for JsValue {
     fn from(e: Error) -> Self {
-        let error = js_sys::Error::new(&e.to_string());
-        error.set_name(match e {
-            Error::Unsupported => "Unsupported",
-            Error::Corrupt => "Corrupt",
-            Error::Resource(_) => "Resource",
-            Error::InvalidRegion { .. } => "InvalidRegion",
-            Error::Constraints(_) => "Constraints",
-            Error::Io(_) => "Io",
-        });
-        error.into()
+        js_error(&e, &e.to_string())
     }
 }
 
@@ -54,7 +64,7 @@ pub struct Header(Inspection);
 pub fn inspect_header(prefix: &[u8], file_len: usize) -> JsResult<Header> {
     #[cfg(feature = "metrics")]
     crate::metrics::copied(prefix.len());
-    Ok(Header(crate::inspect(prefix, file_len)?))
+    Ok(Header(inspect::inspect(prefix, file_len)?))
 }
 
 #[wasm_bindgen]
@@ -74,11 +84,15 @@ impl Header {
         }
     }
 
+    #[cfg(feature = "benchmarks")]
     pub fn metadata(&self) -> JsResult<JsValue> {
         js(self.info()?)
     }
 
-    pub fn validate(&self, value: JsValue) -> JsResult<()> {
+    pub fn validate(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
+    ) -> JsResult<()> {
         let meta = self.info()?;
         // A JPEG trailer may put the file over budget even when the image
         // fits. Use a lower bound until prepare can check the complete input.
@@ -110,14 +124,19 @@ impl Header {
         Ok((meta, copied))
     }
 
-    pub fn prepare(&self, bytes: Uint8Array, value: JsValue) -> JsResult<Prepared> {
+    #[wasm_bindgen(unchecked_return_type = "PreparedImage")]
+    pub fn prepare(
+        &self,
+        bytes: Uint8Array,
+        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
+    ) -> JsResult<JsValue> {
         let (meta, copied) = self.check(&bytes)?;
         let request = request(value, meta)?;
         let len = copied.as_ref().map_or(meta.encoded_len, Vec::len);
         let plan = meta.plan(&request, Some(len))?;
         if plan.passthrough {
-            return Ok(Prepared {
-                view: meta.view(plan, meta.format, len, None),
+            return js(&JsImage {
+                view: meta.view(plan, meta.format),
                 bytes: if len == meta.encoded_len {
                     bytes
                 } else {
@@ -126,67 +145,88 @@ impl Header {
             });
         }
         let input = copied.unwrap_or_else(|| copy_input(&bytes));
-        Ok(codec::prepare(meta, &input, plan, request.limits)?.into())
+        rendered(meta, codec::prepare(meta, &input, plan))
     }
 
+    #[cfg(feature = "benchmarks")]
     pub fn decode(&self, bytes: Uint8Array) -> JsResult<Decoded> {
         let (meta, copied) = self.check(&bytes)?;
         meta.check_decode_budget(true)?;
         let input = copied.unwrap_or_else(|| copy_input(&bytes));
-        Ok(Decoded(codec::decode(meta, &input)?))
+        Ok(Decoded(crate::benchmark::decode_bytes(meta, &input)?))
     }
 }
 
+#[cfg(feature = "benchmarks")]
 #[wasm_bindgen]
-pub struct Decoded(crate::Decoded);
+pub struct Decoded(crate::benchmark::Decoded);
 
+#[cfg(feature = "benchmarks")]
 #[wasm_bindgen]
 impl Decoded {
-    pub fn prepare(&self, value: JsValue) -> JsResult<Prepared> {
-        Ok(self.0.prepare(&request(value, self.0.metadata())?)?.into())
+    #[wasm_bindgen(unchecked_return_type = "PreparedImage")]
+    pub fn prepare(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
+    ) -> JsResult<JsValue> {
+        let meta = self.0.metadata();
+        rendered(meta, self.0.prepare(&request(value, meta)?))
     }
 }
 
-#[wasm_bindgen]
-pub struct Prepared {
-    view: View,
+// Serialize the envelope and view, but pass through the JS array by identity.
+#[derive(Serialize)]
+struct JsImage {
+    #[serde(with = "serde_wasm_bindgen::preserve")]
     bytes: Uint8Array,
+    view: View,
 }
 
-impl From<PreparedImage<'_>> for Prepared {
-    fn from(p: PreparedImage) -> Self {
-        #[cfg(feature = "metrics")]
-        crate::metrics::copied(p.bytes.len());
-        Prepared {
-            bytes: Uint8Array::from(p.bytes.as_ref()),
-            view: p.view,
+fn rendered(meta: &Metadata, result: crate::Result<PreparedImage>) -> JsResult<JsValue> {
+    // Only suggest a smaller region after an encoding attempt, not during validation.
+    let image = result.map_err(|e| match e {
+        Error::Constraints(_) => {
+            let message = format!(
+                "Original {} × {}. {e}. Try a smaller region.",
+                meta.width, meta.height
+            );
+            js_error(&e, &message)
         }
-    }
+        _ => e.into(),
+    })?;
+    #[cfg(feature = "metrics")]
+    crate::metrics::copied(image.bytes.len());
+    js(&JsImage {
+        bytes: Uint8Array::from(image.bytes.as_slice()),
+        view: image.view,
+    })
 }
 
+#[cfg(feature = "benchmarks")]
+#[wasm_bindgen(js_name = toOriginalRegion)]
+pub fn to_original_region(view: JsValue, rect: JsValue) -> JsResult<JsValue> {
+    js(&crate::benchmark::to_original_region(
+        &serde_wasm_bindgen::from_value(view)?,
+        serde_wasm_bindgen::from_value(rect)?,
+    )?)
+}
+
+#[cfg(feature = "benchmarks")]
 #[wasm_bindgen]
-impl Prepared {
-    #[wasm_bindgen(getter)]
-    pub fn bytes(&self) -> Uint8Array {
-        self.bytes.clone()
-    }
-
-    pub fn info(&self) -> JsResult<JsValue> {
-        js(&self.view)
-    }
-
-    #[wasm_bindgen(js_name = toOriginalRegion)]
-    pub fn to_original_region(&self, rect: JsValue) -> JsResult<JsValue> {
-        js(&self
-            .view
-            .to_original_region(serde_wasm_bindgen::from_value(rect)?)?)
-    }
-
-    pub fn compatible(&self, saved: &str, current: &str, value: JsValue) -> JsResult<bool> {
-        Ok(self
-            .view
-            .compatible(saved, current, &serde_wasm_bindgen::from_value(value)?))
-    }
+pub fn compatible(
+    view: JsValue,
+    byte_len: usize,
+    saved: &str,
+    current: &str,
+    value: JsValue,
+) -> JsResult<bool> {
+    Ok(crate::benchmark::compatible(
+        &serde_wasm_bindgen::from_value(view)?,
+        byte_len,
+        saved,
+        current,
+        &serde_wasm_bindgen::from_value(value)?,
+    ))
 }
 
 #[cfg(feature = "metrics")]

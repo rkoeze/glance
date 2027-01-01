@@ -4,8 +4,9 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 
 const target = "wasm32-unknown-unknown";
-const metrics = process.argv.includes("--metrics");
-const out = metrics ? "target/instrumented" : "extensions/pi-glance/pkg";
+const feature = process.argv.includes("--metrics") ? "metrics"
+  : process.argv.includes("--benchmarks") ? "benchmarks" : undefined;
+const out = feature === "metrics" ? "target/instrumented" : feature ? "target/benchmarks" : "extensions/pi-glance/pkg";
 const bindgen = existsSync("target/bin/wasm-bindgen") ? "target/bin/wasm-bindgen" : "wasm-bindgen";
 
 // Rust embeds dependency paths in panic messages. Keep local paths out of the shipped Wasm.
@@ -14,6 +15,6 @@ const flags = process.env.CARGO_ENCODED_RUSTFLAGS ?? process.env.RUSTFLAGS?.trim
 process.env.CARGO_ENCODED_RUSTFLAGS = [flags, `--remap-path-prefix=${cargoHome}=/cargo`].filter(Boolean).join("\x1f");
 
 execFileSync("cargo", ["build", "--release", "--locked", "--target", target,
-  ...(metrics ? ["--features", "metrics"] : [])], { stdio: "inherit" });
+  ...(feature ? ["--features", feature] : [])], { stdio: "inherit" });
 execFileSync(bindgen, ["--target", "experimental-nodejs-module", "--remove-name-section", "--out-dir", out,
   `target/${target}/release/glance.wasm`], { stdio: "inherit" });

@@ -2,28 +2,51 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { PNG } from "pngjs";
-import { fromBytes, inspectFile, type Request } from "../extensions/pi-glance/bindings.ts";
-import { inspect } from "../extensions/pi-glance/pkg/glance.js";
+import * as bindings from "../extensions/pi-glance/bindings.ts";
+import { withHeader } from "../extensions/pi-glance/internal.ts";
+import * as wasm from "../extensions/pi-glance/pkg/glance.js";
+
+const { inspect } = wasm;
 
 const fixture = (name: string) => readFileSync(`tests/fixtures/${name}`);
-const requestFor = (maxWidth: number, maxHeight: number, maxBytes = 3_538_944): Request => ({
+const requestFor = (maxWidth: number, maxHeight: number, maxBytes = 3_538_944): bindings.Request => ({
   limits: { maxWidth, maxHeight, maxBytes },
 });
 
+test("the shipped bindings expose only preparation and the Wasm header bridge", () => {
+  assert.deepEqual(Object.keys(bindings), ["prepare"]);
+  assert.deepEqual(Object.keys(wasm).sort(), ["Header", "inspect"]);
+  assert.ok(!("decode" in wasm.Header.prototype));
+  assert.ok(!("metadata" in wasm.Header.prototype));
+  assert.ok(!("dimensions" in wasm.Header.prototype));
+});
+
 test("inspection reads only the required prefix and passthrough returns the host buffer", () => {
-  const { bytesRead, metadata } = inspectFile("tests/fixtures/screen.png");
-  assert.ok(bytesRead < metadata.encodedLen);
+  let bytesRead = 0;
+  withHeader("tests/fixtures/screen.png", (prefix, len) => {
+    bytesRead = prefix.length;
+    assert.ok(bytesRead < len);
+    return inspect(prefix, len);
+  }, header => {
+    assert.equal(header.needed, 0);
+    assert.throws(() => header.validate({
+      ...requestFor(1280, 720), region: { x: 3840, y: 0, width: 1, height: 1 },
+    }), { name: "InvalidRegion", message: /3840 × 2160/ });
+  });
+  assert.ok(bytesRead > 0);
 
   const bytes = fixture("exif-1.png");
   const partial = inspect(bytes.subarray(0, 33), bytes.length);
   assert.equal(partial.needed, bytes.length);
   partial.free();
 
-  const source = fromBytes(bytes);
-  const image = source.prepare(requestFor(5, 3, bytes.length));
+  const header = inspect(bytes, bytes.length);
+  const image = header.prepare(bytes, requestFor(5, 3, bytes.length));
+  header.free();
+  assert.equal(Object.getPrototypeOf(image), Object.prototype);
+  assert.deepEqual(Object.keys(image).sort(), ["bytes", "view"]);
   assert.equal(image.bytes, bytes);
-  image.free();
-  source.free();
+  assert.equal(image.view.format, "png");
 });
 
 test("header validation defers JPEG trailer sizing and passthrough borrows only the image", () => {
@@ -34,47 +57,51 @@ test("header validation defers JPEG trailer sizing and passthrough borrows only 
   jpeg.writeUInt16BE(12901, sof + 7);
   const file = Buffer.concat([jpeg, Buffer.alloc(8192)]);
   const header = inspect(jpeg, file.length);
-  assert.equal(header.metadata().encodedLen, file.length);
   header.validate(requestFor(2000, 2000));
+  // @ts-expect-error Verify Rust rejects malformed requests from untyped callers.
   assert.throws(() => header.validate({ limits: {} }), { name: "Constraints" });
   assert.throws(() => header.validate(requestFor(10000, 10000)), { name: "Resource" });
 
   const request = requestFor(12901, 22870, jpeg.length);
   header.validate(request);
   const image = header.prepare(file, request);
+  header.free();
+  assert.deepEqual([image.view.sourceWidth, image.view.sourceHeight], [12901, 22870]);
   assert.equal(image.bytes.buffer, file.buffer);
   assert.equal(image.bytes.byteOffset, file.byteOffset);
   assert.deepEqual(Buffer.from(image.bytes), jpeg);
-  image.free();
+});
+
+test("prepare validates the JPEG ending after inspection", () => {
+  const bytes = fixture("baseline.jpg").subarray(0, -2);
+  const header = inspect(bytes, bytes.length);
+  assert.throws(() => header.prepare(bytes, requestFor(5, 3)), { name: "Corrupt" });
   header.free();
 });
 
-test("prepare and decode both validate the JPEG ending after inspection", () => {
-  const source = fromBytes(fixture("baseline.jpg").subarray(0, -2));
-  assert.throws(() => source.prepare(requestFor(5, 3)), { name: "Corrupt" });
-  assert.throws(() => source.decode(), { name: "Corrupt" });
-  source.free();
+test("Wasm reports upright dimensions when encoding cannot fit", () => {
+  const bytes = fixture("exif-6.png");
+  const header = inspect(bytes, bytes.length);
+  const request = requestFor(3, 5, 60);
+  header.validate(request);
+  assert.throws(() => header.prepare(bytes, request), {
+    name: "Constraints", message: /^Original 3 × 5\..*byte budget\. Try a smaller region\.$/,
+  });
+  header.free();
 });
 
-test("decoded pixels and upright metadata survive freeing the source", () => {
-  const source = fromBytes(fixture("exif-6.png"));
-  const meta = source.metadata();
-  const decoded = source.decode();
-  source.free();
-
-  assert.deepEqual([meta.width, meta.height, meta.orientation], [3, 5, 6]);
-  const request = requestFor(2, 3);
-  const image = decoded.prepare(request);
-  decoded.free();
-  assert.deepEqual(image.info(), {
+test("rendering returns plain bytes and upright coordinates after freeing the header", () => {
+  const image = bindings.prepare("tests/fixtures/exif-6.png", requestFor(2, 3));
+  assert.equal(Object.getPrototypeOf(image), Object.prototype);
+  assert.deepEqual(Object.keys(image).sort(), ["bytes", "view"]);
+  const { bytes, view } = image;
+  assert.ok(bytes instanceof Uint8Array);
+  assert.deepEqual(view, {
     format: "png", width: 2, height: 3, sourceWidth: 3, sourceHeight: 5,
     sourceRect: { x: 0, y: 0, width: 3, height: 5 },
   });
-  assert.deepEqual(image.toOriginalRegion({ x: 1, y: 1, width: 1, height: 1 }),
-    { x: 1, y: 1, width: 2, height: 3 });
-  assert.ok(image.compatible("a", "a", request));
-  assert.ok(!image.compatible("a", "b", request));
-  image.free();
+  const { width, height } = PNG.sync.read(Buffer.from(bytes));
+  assert.deepEqual([width, height], [2, 3]);
 });
 
 test("a byte-limited crop shrinks rather than losing transparency", () => {
@@ -84,16 +111,16 @@ test("a byte-limited crop shrinks rather than losing transparency", () => {
     const y = Math.floor(i / 4 / input.width);
     input.data.set([x * y, x * (255 - y), x * x + y * y, 128], i);
   }
-  const source = fromBytes(PNG.sync.write(input));
+  const bytes = PNG.sync.write(input);
+  const header = inspect(bytes, bytes.length);
   const region = { x: 7, y: 4, width: 64, height: 64 };
   const request = { ...requestFor(80, 80, 3000), region };
-  const image = source.prepare(request);
+  const image = header.prepare(bytes, request);
+  header.free();
   assert.ok(image.bytes.byteLength <= request.limits.maxBytes);
-  const { format, width } = image.info();
+  const { format, width } = image.view;
   assert.equal(format, "png");
   assert.ok(width < region.width);
   const { data } = PNG.sync.read(Buffer.from(image.bytes));
   for (let i = 3; i < data.length; i += 4) assert.equal(data[i], 128);
-  image.free();
-  source.free();
 });

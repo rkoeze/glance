@@ -33,6 +33,7 @@ pub struct Metadata {
     pub(crate) jpeg_scan_start: Option<usize>,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "benchmarks"))]
 #[derive(Debug)]
 pub enum Inspection {
     Ready(Metadata),
@@ -40,7 +41,20 @@ pub enum Inspection {
 }
 
 /// No pixel decode. A readable header does not guarantee a decodable image.
+#[cfg(any(target_arch = "wasm32", feature = "benchmarks"))]
 pub fn inspect(prefix: &[u8], file_len: usize) -> Result<Inspection> {
+    match checked_header(prefix, file_len) {
+        Ok(info) => Ok(Inspection::Ready(info)),
+        Err(Error::Corrupt) if prefix.len() < file_len => Ok(Inspection::NeedMore(
+            (prefix.len() * 2)
+                .clamp(4096, MAX_HEADER_BYTES)
+                .min(file_len),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+fn checked_header(prefix: &[u8], file_len: usize) -> Result<Metadata> {
     if file_len > MAX_FILE_BYTES {
         return Err(Error::Resource("encoded file exceeds 128 MiB"));
     }
@@ -49,25 +63,15 @@ pub fn inspect(prefix: &[u8], file_len: usize) -> Result<Inspection> {
     }
     let bytes = &prefix[..prefix.len().min(MAX_HEADER_BYTES)];
     match header(bytes, file_len) {
-        Ok(info) => Ok(Inspection::Ready(info)),
-        Err(Error::Corrupt) if bytes.len() < file_len => {
-            if bytes.len() == MAX_HEADER_BYTES {
-                return Err(Error::Resource("header exceeds 1 MiB"));
-            }
-            Ok(Inspection::NeedMore(
-                (bytes.len() * 2)
-                    .clamp(4096, MAX_HEADER_BYTES)
-                    .min(file_len),
-            ))
+        Err(Error::Corrupt) if bytes.len() == MAX_HEADER_BYTES && bytes.len() < file_len => {
+            Err(Error::Resource("header exceeds 1 MiB"))
         }
-        Err(e) => Err(e),
+        result => result,
     }
 }
 
 pub(crate) fn complete(bytes: &[u8]) -> Result<(Metadata, usize)> {
-    let Inspection::Ready(meta) = inspect(bytes, bytes.len())? else {
-        return Err(Error::Corrupt);
-    };
+    let meta = checked_header(bytes, bytes.len())?;
     let len = meta.image_len(bytes, || bytes)?;
     Ok((meta, len))
 }

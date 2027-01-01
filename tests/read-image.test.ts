@@ -72,6 +72,7 @@ test("impossible budgets return text only, with guidance if encoding was attempt
     assert.equal(result.content[0].type, "text");
     // 81 Base64 characters allow 60 bytes: enough for headers but not even a 1 × 1 image.
     if (maxBytes === 81) assert.match(result.content[0].text, /Original 5 × 3.*byte budget.*Try a smaller region/);
+    else assert.doesNotMatch(result.content[0].text, /Try a smaller region/);
   }
 });
 

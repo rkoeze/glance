@@ -1,16 +1,10 @@
 use crate::{
-    Decoded, Error, Format, Limits, Metadata, Plan, PreparedImage, Rect, Result, inspect,
-    render::Renderer,
+    Error, Format, Limits, Metadata, Plan, PreparedImage, Rect, Result, inspect, render::Renderer,
 };
 use std::io::{self, Cursor, Write};
 use zune_jpeg::{JpegScale, ScanlineReadStatus, ScanlineStatus};
 
-pub(crate) fn prepare(
-    meta: &Metadata,
-    bytes: &[u8],
-    plan: Plan,
-    limits: Limits,
-) -> Result<PreparedImage<'static>> {
+pub(crate) fn prepare(meta: &Metadata, bytes: &[u8], plan: Plan) -> Result<PreparedImage> {
     let pixels = match jpeg_overview(meta, bytes, plan)? {
         Some(pixels) => pixels,
         None => {
@@ -19,7 +13,7 @@ pub(crate) fn prepare(
             render.finish()
         }
     };
-    encode(meta, pixels, plan, limits)
+    encode(meta, pixels, plan)
 }
 
 fn jpeg_reader<'a>(meta: &Metadata, bytes: &'a [u8]) -> Result<inspect::JpegReader<'a>> {
@@ -79,20 +73,6 @@ fn jpeg_overview(meta: &Metadata, bytes: &[u8], plan: Plan) -> Result<Option<Vec
     Ok(Some(render.finish()))
 }
 
-pub(crate) fn decode(meta: &Metadata, bytes: &[u8]) -> Result<Decoded> {
-    meta.check_decode_budget(true)?;
-    #[cfg(feature = "metrics")]
-    crate::metrics::source_raster();
-    let mut pixels = Vec::with_capacity(meta.stride() * meta.stored_height as usize);
-    rows(meta, bytes, |row| pixels.extend_from_slice(row))?;
-    #[cfg(feature = "metrics")]
-    crate::metrics::copied(pixels.len());
-    Ok(Decoded {
-        pixels,
-        metadata: meta.clone(),
-    })
-}
-
 fn buffered_rows<T, E>(
     frame_len: usize,
     stride: usize,
@@ -107,7 +87,7 @@ fn buffered_rows<T, E>(
     Ok(())
 }
 
-fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()> {
+pub(crate) fn rows(meta: &Metadata, bytes: &[u8], mut push: impl FnMut(&[u8])) -> Result<()> {
     #[cfg(feature = "metrics")]
     crate::metrics::decode();
     let stride = meta.stride();
@@ -285,10 +265,9 @@ fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
 pub(crate) fn encode(
     meta: &Metadata,
     mut pixels: Vec<u8>,
-    initial: Plan,
-    limits: Limits,
-) -> Result<PreparedImage<'static>> {
-    let mut plan = initial;
+    mut plan: Plan,
+) -> Result<PreparedImage> {
+    let limits = plan.limits;
     let mut out = Output {
         bytes: Vec::new(),
         limit: limits.max_bytes.min(crate::MAX_FILE_BYTES),
@@ -339,10 +318,8 @@ pub(crate) fn encode(
     {
         return Err(Error::Constraints("encoder produced a noncompliant image"));
     }
-    let fallback =
-        format == Format::Jpeg || (plan.width, plan.height) != (initial.width, initial.height);
     Ok(PreparedImage {
-        view: meta.view(plan, format, bytes.len(), fallback.then_some(limits)),
-        bytes: bytes.into(),
+        view: meta.view(plan, format),
+        bytes,
     })
 }

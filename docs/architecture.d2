@@ -2,26 +2,91 @@ direction: down
 vars: {
   d2-config: {
     pad: 32
-    title: Glance image preparation
-    description: Pi uses a Node worker and bundled Wasm. Native callers use the same Rust core directly.
+    title: Glance image preparation and API reference
+    description: Pi runs the image processor in a Node worker using bundled Wasm. Native callers use glance::prepare. Both prepare a local path and optional crop within limits. The reference separates public APIs from internal calls.
   }
 }
 
-# extensions/pi-glance/processor.ts: prepareImage
-tool: Pi · read_image
-worker: Node worker
-tool <-> worker: "Queue request and reply\nvia postMessage" {style.stroke-dash: 4}
+# extensions/pi-glance/index.ts:8,32
+# extensions/pi-glance/processor.ts:11,45,55 and extensions/pi-glance/worker.ts:5,8
+tool: "Pi · read_image\nApply model limits"
+worker: "Node worker\nOne job at a time"
+tool <-> worker: "Async postMessage\nprocessor.ts:45" {style.stroke-dash: 4}
 
-# src/lib.rs: open, from_bytes
+# src/lib.rs:216
 app: Rust application
-native: Native library
-app -> native: Pass a path or bytes
+native: "Native Rust API\nglance::prepare"
+app -> native: Pass path and request
 
-file: Local image {shape: stored-data}
-file -> worker: Read on each call
-file -> native: Read when given a path
+# extensions/pi-glance/internal.ts:18,24 and src/lib.rs:229,239
+file: "Local image\nPNG, JPEG or WebP" {shape: stored-data}
+file -> native: "Read file\nsrc/lib.rs:239"
+file -> worker: "Read prefix first\ninternal.ts:30"
 
-# src/wasm.rs: Header::prepare
-core: "Shared Rust core\nPrepare a whole image or crop within limits"
-worker -> core: Call via bundled Wasm
-native -> core: Call directly
+core: Shared Rust core {
+  # src/inspect.rs:57 and src/lib.rs:115
+  plan: "Inspect header · src/inspect.rs:57\nCheck crop and limits · src/lib.rs:115"
+
+  # src/lib.rs:170,181,219 and src/wasm.rs:137–145,179
+  result: "Image bytes + View\nFormat, dimensions and source region"
+  plan -> result: "Reuse bytes if the full,\nupright image fits\nsrc/lib.rs:126–129"
+
+  # src/codec.rs:7,265 and src/render.rs:56
+  render: "Crop, orient and downscale\nas needed · src/render.rs:56"
+  plan -> render: "Otherwise, decode pixels\nsrc/codec.rs:7"
+  render -> result: "Encode PNG or JPEG\nwithin the byte limit\nsrc/codec.rs:265"
+}
+
+# src/lib.rs:217,218,252
+native -> core.plan: "Direct call\nsrc/lib.rs:218"
+
+# extensions/pi-glance/bindings.ts:6–9, src/wasm.rs:64,92,128 and scripts/build-wasm.mjs:17
+worker -> core.plan: "Wasm call\nsrc/wasm.rs:128"
+
+api: "API reference · simplified signatures" {
+  near: center-right
+  grid-columns: 1
+  grid-gap: 20
+  *.style.font-size: 16
+
+  pi: "Pi tool · extensions/pi-glance/index.ts" {
+    shape: sql-table
+    "read_image({ path: string, region?: Region })": "index.ts:16–32"
+    "Success: Base64 image + text, details: View": "index.ts:39–46"
+    "Failure: text, isError: true, details: { code }": "index.ts:47–50"
+  }
+
+  rust: Native Rust API {
+    shape: sql-table
+    "prepare(path: impl AsRef<Path>, request: &Request) → Result<PreparedImage>": "src/lib.rs:216"
+    "PreparedImage { bytes: Vec<u8>, view: View }": "src/lib.rs:170"
+    "Error: Io, Unsupported, Corrupt, InvalidRegion, Resource, Constraints": "src/lib.rs:16"
+  }
+
+  types: "Shared data · types.d.ts / src/lib.rs (Node field names)" {
+    shape: sql-table
+    "Request { region?: Region, limits }": "types.d.ts:3 · src/lib.rs:99"
+    "Region / Rect { x, y, width, height } · upright original pixels": "types.d.ts:1 · src/lib.rs:45"
+    "limits { maxWidth, maxHeight, maxBytes } · before Base64": "types.d.ts:5 · src/lib.rs:90"
+    "View · output: format, width, height": "types.d.ts:8 · src/lib.rs:182"
+    "View · original: sourceWidth, sourceHeight, sourceRect": "types.d.ts:11 · src/lib.rs:185"
+  }
+
+  worker: "Internal · Pi extension (extensions/pi-glance/)" {
+    shape: sql-table
+    "resolveRequest(model, region?) → Request": "index.ts:8"
+    "prepareImage(path, request, signal?: AbortSignal) → Promise<PreparedImage>": "processor.ts:49–58"
+    "Worker: { path, request } → PreparedImage | { error: { code, message } }": "worker.ts:5–12"
+    "prepare(path, request) → PreparedImage": "bindings.ts:6"
+  }
+
+  wasm: "Internal · Wasm bridge" {
+    shape: sql-table
+    "inspect(prefix, fileLength) → Header": "src/wasm.rs:64"
+    "header.needed → required prefix size or 0": "src/wasm.rs:80"
+    "header.validate(request) before reading the rest": "bindings.ts:8 · src/wasm.rs:92"
+    "header.prepare(bytes, request) → PreparedImage": "src/wasm.rs:128"
+    "Plain { bytes: Uint8Array, view: View } · no result handle": "types.d.ts:15 · src/wasm.rs:179"
+    "header.free() after each inspection": "internal.ts:37"
+  }
+}
