@@ -56,6 +56,8 @@ test("Pi reopens the path, detects the format by content and omits JPEG trailers
     resize.maxBytes = data.length + 1;
     const { content } = await read("@image.jpg");
     assert.deepEqual(content[0], { type: "image", mimeType: `image/${format}`, data });
+    assert.equal(content[1].type, "text");
+    assert.doesNotMatch(content[1].text, /Downscaled|smaller region/);
     assert.strictEqual(await normalizeToolResultImages(content, { resizeOptions: resize }), content);
   }
 });
@@ -109,7 +111,7 @@ test("an exact Base64 limit keeps the PNG lossless and prevents a second resize 
   assert.strictEqual(await normalizeToolResultImages(result.content, { resizeOptions: resize }), result.content);
 });
 
-test("Pi reports original crop coordinates and respects the current model's dimensions", async t => {
+test("Pi suggests smaller regions only for downscaled images and crops", async t => {
   const { read, resize } = await workspace(t);
   const file = resolve("tests/fixtures/screen.png");
   const defaults = await read(file);
@@ -118,15 +120,20 @@ test("Pi reports original crop coordinates and respects the current model's dime
 
   resize.maxWidth = 1280;
   resize.maxHeight = 720;
-  const region = { x: 1200, y: 300, width: 720, height: 480 };
-  for (const crop of [undefined, region]) {
+  const hint = "For more detail, use read_image with a smaller region in original image coordinates.";
+  const large = { x: 1200, y: 300, width: 1800, height: 1200 };
+  const small = { x: 1200, y: 300, width: 720, height: 480 };
+  for (const [crop, expected] of [
+    [undefined, `Downscaled to 1280 × 720. ${hint}`],
+    [large, `Crop (1200, 300), 1800 × 1200. Downscaled to 1080 × 720. ${hint}`],
+    [small, "Crop (1200, 300), 720 × 480. Returned 720 × 480. Crop coordinates use original pixels."],
+  ] as const) {
     const { content, details } = await read(file, crop);
     const [image, note] = content;
     assert.equal(image.type, "image");
     assert.equal(image.mimeType, "image/png");
     assert.equal(note.type, "text");
-    assert.match(note.text, /Original 3840 × 2160.*Crop coordinates use original pixels/);
-    assert.match(note.text, crop ? /Crop \(1200, 300\), 720 × 480\. Returned 720 × 480/ : /Returned 1280 × 720/);
+    assert.equal(note.text, `Original 3840 × 2160. ${expected}`);
     assert.ok("sourceRect" in details);
     if (crop) assert.deepEqual(details.sourceRect, crop);
     assert.strictEqual(await normalizeToolResultImages(content, { resizeOptions: resize }), content);

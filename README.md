@@ -23,7 +23,7 @@ Ask Pi to use `read_image` with a path and an optional crop:
 
 Without `region`, you get the whole image, scaled down if needed. For a crop, count pixels from the top-left of the **full-size, upright original**, not the returned preview. Each call reopens the file and gets the full budget. Paths must resolve to regular files; symlinks are fine.
 
-The tool returns an image, a note with the original and returned dimensions, and structured `details`. Errors return text only. The extension doesn't replace Pi's built-in `read` or process prompt attachments. To offer only this tool, run `pi --tools read_image`.
+The tool returns an image, a note with the original and returned dimensions, and structured `details`. If the image or crop was downscaled, the note suggests reading a smaller region for more detail. Errors return text only. The extension doesn't replace Pi's built-in `read` or process prompt attachments. To offer only this tool, run `pi --tools read_image`.
 
 Glance uses the active model's `inputLimits.images.resize` on each call. The defaults are 2000 × 2000 pixels and strictly less than 4.5 MiB of padded Base64 to avoid a second resize by Pi.
 

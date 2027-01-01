@@ -38,7 +38,7 @@ const readImage = defineTool<typeof parameters, View | { code: string }>({
       signal?.throwIfAborted();
       const rect = view.sourceRect;
       const crop = region ? ` Crop (${rect.x}, ${rect.y}), ${rect.width} × ${rect.height}.` : "";
-      const text = `Original ${view.sourceWidth} × ${view.sourceHeight}.${crop} Returned ${view.width} × ${view.height}. Crop coordinates use original pixels.`;
+      const text = `Original ${view.sourceWidth} × ${view.sourceHeight}.${crop} ${resolutionNote(view)}`;
       const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
       return {
         content: [{ type: "image", data, mimeType: `image/${view.format}` }, { type: "text", text }],
@@ -51,6 +51,13 @@ const readImage = defineTool<typeof parameters, View | { code: string }>({
     }
   },
 });
+
+function resolutionNote({ width, height, sourceRect }: View): string {
+  const size = `${width} × ${height}`;
+  return width < sourceRect.width || height < sourceRect.height
+    ? `Downscaled to ${size}. For more detail, use read_image with a smaller region in original image coordinates.`
+    : `Returned ${size}. Crop coordinates use original pixels.`;
+}
 
 export default function glance(pi: ExtensionAPI) {
   pi.registerTool(readImage);
