@@ -1,0 +1,16 @@
+name: Glance
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - run: cargo fmt --check && cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo test --release --locked --features metrics
+      - run: cargo clippy --locked --lib --target wasm32-unknown-unknown --all-features -- -D warnings
+      - run: cargo build --release --locked --lib --target wasm32-unknown-unknown
