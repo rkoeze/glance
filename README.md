@@ -1,12 +1,12 @@
 # Glance
 
-Prepare a still PNG, JPEG or WebP within pixel and byte limits. The [Rust and Node APIs](docs/architecture.svg) use the same Rust core. Processing is local, with no network requests or image cache.
+Prepare a still PNG, JPEG or WebP within pixel and byte limits. The [native Rust and WebAssembly APIs](docs/architecture.svg) share one Rust image pipeline, with no network requests or image cache.
 
-Pass a local path, optional crop and output limits. Crop coordinates are pixels from the top-left of the **full-size, upright original**. Each call reopens the file. Paths must resolve to regular files; symlinks are fine.
+A request specifies output limits and an optional crop. Crop coordinates are pixels from the top-left of the **full-size, upright original**.
 
 ## Native Rust
 
-Call `glance::prepare(path, &request)` for each image or crop. It opens the file and returns a `PreparedImage` with owned `bytes` and a `view` describing the output and its source rectangle.
+Call `glance::prepare(path, &request)` for each image or crop. Each call reopens the file and returns a `PreparedImage` with owned `bytes` and a `view` describing the output and its source rectangle. Paths must resolve to regular files; symlinks are fine.
 
 ```rust
 use glance::{Limits, Rect, Request, prepare};
@@ -24,22 +24,16 @@ let crop = prepare("screen.png", &Request {
 
 `max_bytes` is an inclusive limit on encoded output, before Base64. When an upright original fits, Glance returns the file buffer without decoding pixels. Otherwise it renders without upscaling, preserves transparency and returns `Error::Constraints` if no encoding fits.
 
-## Node.js
+## WebAssembly
 
-Build the Node library as described below. From this checkout:
+The host supplies the encoded bytes. The [Wasm exports](src/wasm.rs) use `wasm-bindgen` and do not access the filesystem.
 
-```js
-import { prepare } from "glance";
+1. Call `inspect(prefix, fileLength)`. If `header.needed` is nonzero, free the header and repeat with that many bytes from the start of the image.
+2. Once the header is ready, call `header.validate(request)` to reject invalid crops or limits before loading the rest.
+3. Call `header.prepare(bytes, request)` with the complete input. The result is a plain `{ bytes, view }` object. Passthrough reuses the host buffer.
+4. Free each header, including on errors. The result needs no cleanup.
 
-const limits = { maxWidth: 1280, maxHeight: 720, maxBytes: 3_538_941 };
-const overview = prepare("screen.png", { limits });
-const crop = prepare("screen.png", {
-  region: { x: 1200, y: 300, width: 720, height: 480 },
-  limits,
-});
-```
-
-`prepare` is synchronous. It reads the header and checks the request before reading the remaining bytes. It returns a plain `{ bytes: Uint8Array, view }` object, reusing the host buffer for passthrough. The view includes the output format and dimensions plus `sourceWidth`, `sourceHeight` and `sourceRect` in original pixels.
+The Wasm request uses `{ region?, limits: { maxWidth, maxHeight, maxBytes } }`. The view includes `format`, `width`, `height`, `sourceWidth`, `sourceHeight` and `sourceRect`.
 
 ## Limits
 
@@ -47,23 +41,15 @@ Files are limited to 128 MiB, headers to 1 MiB and inputs to 100,000 pixels per 
 
 ## Development
 
-For native Rust, use Rust 1.96.0 and run:
+Build and test with Rust 1.96.0:
 
 ```sh
 cargo test --release --locked
 cargo test --release --locked --features metrics
-```
-
-The Node build also needs Node 22.19+, the Wasm target and the matching `wasm-bindgen` CLI:
-
-```sh
 rustup target add wasm32-unknown-unknown
-cargo install --locked wasm-bindgen-cli --version 0.2.130
-npm ci
-npm run build
-npm run check && npm test
+cargo build --release --locked --lib --target wasm32-unknown-unknown
 ```
 
-The build writes the standalone Node library to `target/node/`. Keep the entire directory together, including the [third-party notices](node/THIRD-PARTY.md). Its entry point is `bindings.js`. Rebuild after changing the Rust core, `src/wasm.d.ts` or the Node bindings.
+Cargo writes `target/wasm32-unknown-unknown/release/glance.wasm`. To generate bindings for your host, use the `wasm-bindgen` CLI version pinned in [Cargo.toml](Cargo.toml). Include the [third-party notices](THIRD-PARTY.md) when distributing the module.
 
-The opt-in `benchmarks` feature enables header inspection, retained decoding, coordinate mapping and reuse checks. `metrics` adds instrumentation. Build the corresponding Wasm variants with `npm run build -- --benchmarks` and `npm run build -- --metrics`; they write to `target/benchmarks/` and `target/instrumented/` respectively.
+The opt-in `benchmarks` feature enables header inspection for native callers, retained decoding, coordinate mapping and reuse checks. `metrics` adds instrumentation.

@@ -1,6 +1,6 @@
 # Third-party notices for Glance
 
-These notices cover the WebAssembly module and its Node bindings in [`pkg/`](pkg/).
+These notices cover the Glance WebAssembly module and its generated bindings.
 
 This software is based in part on the work of the Independent JPEG Group
 (the forward DCT in `jpeg-encoder`).

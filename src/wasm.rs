@@ -9,9 +9,6 @@ use wasm_bindgen::prelude::*;
 
 type JsResult<T> = Result<T, JsValue>;
 
-#[wasm_bindgen(typescript_custom_section)]
-const TYPES: &str = include_str!("wasm.d.ts");
-
 fn js_error(error: &Error, message: &str) -> JsValue {
     let js = js_sys::Error::new(message);
     js.set_name(match error {
@@ -89,10 +86,7 @@ impl Header {
         js(self.info()?)
     }
 
-    pub fn validate(
-        &self,
-        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
-    ) -> JsResult<()> {
+    pub fn validate(&self, value: JsValue) -> JsResult<()> {
         let meta = self.info()?;
         // A JPEG trailer may put the file over budget even when the image
         // fits. Use a lower bound until prepare can check the complete input.
@@ -124,12 +118,7 @@ impl Header {
         Ok((meta, copied))
     }
 
-    #[wasm_bindgen(unchecked_return_type = "PreparedImage")]
-    pub fn prepare(
-        &self,
-        bytes: Uint8Array,
-        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
-    ) -> JsResult<JsValue> {
+    pub fn prepare(&self, bytes: Uint8Array, value: JsValue) -> JsResult<JsValue> {
         let (meta, copied) = self.check(&bytes)?;
         let request = request(value, meta)?;
         let len = copied.as_ref().map_or(meta.encoded_len, Vec::len);
@@ -164,11 +153,7 @@ pub struct Decoded(crate::benchmark::Decoded);
 #[cfg(feature = "benchmarks")]
 #[wasm_bindgen]
 impl Decoded {
-    #[wasm_bindgen(unchecked_return_type = "PreparedImage")]
-    pub fn prepare(
-        &self,
-        #[wasm_bindgen(unchecked_param_type = "Request")] value: JsValue,
-    ) -> JsResult<JsValue> {
+    pub fn prepare(&self, value: JsValue) -> JsResult<JsValue> {
         let meta = self.0.metadata();
         rendered(meta, self.0.prepare(&request(value, meta)?))
     }
