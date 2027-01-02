@@ -1,7 +1,6 @@
-# Third-party notices for Glance's Pi extension
+# Third-party notices for Glance
 
-These notices cover the prebuilt WebAssembly module and its Node bindings in
-[`pkg/`](pkg/). See [Cargo.lock](../../Cargo.lock) for dependency versions.
+These notices cover the WebAssembly module and its Node bindings in [`pkg/`](pkg/).
 
 This software is based in part on the work of the Independent JPEG Group
 (the forward DCT in `jpeg-encoder`).

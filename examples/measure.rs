@@ -1,4 +1,4 @@
-//! One standalone benchmark job, driven by pi_benchmarks/scripts/glance-v1/run.py.
+//! Run one standalone benchmark job supplied as JSON on standard input.
 use glance::{
     Error, PreparedImage, Rect, Request,
     benchmark::{Inspection, Metadata, compatible, decode, inspect, to_original_region},

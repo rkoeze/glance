@@ -1,4 +1,4 @@
-//! Extra workloads for the offline benchmark, not part of the Pi build.
+//! Extra workloads for the offline benchmark, not part of the default build.
 use crate::{PreparedImage, Rect, Request, Result, View, codec, render::Renderer};
 
 pub use crate::inspect::{Inspection, Metadata, inspect};

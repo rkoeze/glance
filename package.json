@@ -1,29 +1,19 @@
 {
-  "name": "pi-glance",
+  "name": "glance",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "pi": {
-    "extensions": ["./extensions/pi-glance/index.ts"]
-  },
+  "exports": "./target/node/bindings.js",
+  "files": ["target/node"],
   "scripts": {
     "build": "node scripts/build-wasm.mjs",
     "check": "tsc --noEmit",
     "test": "node --test tests/*.test.ts"
   },
-  "dependencies": {
-    "@earendil-works/pi-durable": "1.10.0"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "typebox": "*"
-  },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "22.20.8",
     "@types/pngjs": "6.0.5",
     "pngjs": "7.0.0",
-    "typebox": "1.3.27",
     "typescript": "5.9.3"
   }
 }

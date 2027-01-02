@@ -1,4 +1,4 @@
-import { withHeader } from "./internal.ts";
+import { withHeader } from "./internal.js";
 import { inspect, type PreparedImage, type Request } from "./pkg/glance.js";
 
 export type { PreparedImage, Region, Request, View } from "./pkg/glance.js";

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { PNG } from "pngjs";
-import * as bindings from "../extensions/pi-glance/bindings.ts";
-import { withHeader } from "../extensions/pi-glance/internal.ts";
-import * as wasm from "../extensions/pi-glance/pkg/glance.js";
+import * as bindings from "glance";
+import { withHeader } from "../target/node/internal.js";
+import * as wasm from "../target/node/pkg/glance.js";
 
 const { inspect } = wasm;
 

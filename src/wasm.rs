@@ -10,7 +10,7 @@ use wasm_bindgen::prelude::*;
 type JsResult<T> = Result<T, JsValue>;
 
 #[wasm_bindgen(typescript_custom_section)]
-const TYPES: &str = include_str!("../extensions/pi-glance/types.d.ts");
+const TYPES: &str = include_str!("wasm.d.ts");
 
 fn js_error(error: &Error, message: &str) -> JsValue {
     let js = js_sys::Error::new(message);
