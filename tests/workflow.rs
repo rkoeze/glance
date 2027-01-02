@@ -368,6 +368,45 @@ fn opaque_crops_drop_only_the_alpha_samples_at_full_precision() {
 }
 
 #[test]
+fn jpeg_fallback_matches_the_encoder_for_grayscale_and_rgb() {
+    use jpeg_encoder::{ColorType, Encoder};
+
+    // Odd dimensions exercise partial JPEG blocks. Only the high byte of each
+    // 16-bit PNG sample should reach the JPEG encoder.
+    let (width, height) = (65, 49);
+    for (color, layout) in [
+        (png::ColorType::Grayscale, ColorType::Luma),
+        (png::ColorType::Rgb, ColorType::Rgb),
+    ] {
+        let pixels: Vec<u8> = (0..width * height * color.samples() as u32)
+            .flat_map(|i| ((i * i) as u16).to_be_bytes())
+            .collect();
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&pixels)
+            .unwrap();
+        let file = TempImage::new(&png);
+        let samples: Vec<_> = pixels.iter().step_by(2).copied().collect();
+        let mut req = image_request(width, height);
+        for quality in [80, 70, 55, 40] {
+            let mut expected = Vec::new();
+            Encoder::new(&mut expected, quality)
+                .encode(&samples, width as u16, height as u16, layout)
+                .unwrap();
+            req.limits.max_bytes = expected.len();
+            let image = prepare(&file.0, &req).unwrap();
+            assert_eq!(image.view.format, Format::Jpeg);
+            assert_eq!(image.bytes, expected);
+        }
+    }
+}
+
+#[test]
 fn tight_budgets_trigger_automatic_jpeg_retries_then_downscaling() {
     let mut input = Vec::new();
     let mut encoder = png::Encoder::new(&mut input, 64, 64);

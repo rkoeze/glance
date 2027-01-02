@@ -1,6 +1,7 @@
 use crate::{
     Error, Format, Limits, Metadata, Plan, PreparedImage, Rect, Result, inspect, render::Renderer,
 };
+use jpeg_encoder::{Encoder, ImageBuffer, JpegColorType, rgb_to_ycbcr};
 use std::io::{self, Cursor, Write};
 use zune_jpeg::{JpegScale, ScanlineReadStatus, ScanlineStatus};
 
@@ -236,18 +237,57 @@ fn strip_opaque_alpha(layout: &mut Metadata, pixels: &mut Vec<u8>) {
     crate::metrics::copied(dest);
 }
 
+// Encoder::encode compiles a separate encoder for every supported input layout.
+// Use one ImageBuffer type for both of Glance's opaque layouts instead.
+#[derive(Clone, Copy)]
+struct JpegPixels<'a> {
+    samples: &'a [u8],
+    width: u16,
+    height: u16,
+    channels: usize,
+}
+
+impl ImageBuffer for JpegPixels<'_> {
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    fn get_jpeg_color_type(&self) -> JpegColorType {
+        if self.channels == 1 {
+            JpegColorType::Luma
+        } else {
+            JpegColorType::Ycbcr
+        }
+    }
+
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
+        let stride = usize::from(self.width) * self.channels;
+        let start = usize::from(y) * stride;
+        let row = &self.samples[start..start + stride];
+        if self.channels == 1 {
+            buffers[0].extend_from_slice(row);
+            return;
+        }
+        let (pixels, _) = row.as_chunks::<3>();
+        for &[r, g, b] in pixels {
+            let (y, cb, cr) = rgb_to_ycbcr(r, g, b);
+            buffers[0].push(y);
+            buffers[1].push(cb);
+            buffers[2].push(cr);
+        }
+    }
+}
+
 fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
-    use jpeg_encoder::{ColorType, Encoder};
     if meta.alpha == Some(true) {
         return false;
     }
-    let (Ok(w), Ok(h)) = (u16::try_from(plan.width), u16::try_from(plan.height)) else {
+    let (Ok(width), Ok(height)) = (u16::try_from(plan.width), u16::try_from(plan.height)) else {
         return false;
-    };
-    let color = if meta.channels() == 1 {
-        ColorType::Luma
-    } else {
-        ColorType::Rgb
     };
     let converted;
     let samples = if meta.sample_size() == 2 {
@@ -257,9 +297,19 @@ fn jpeg(out: &mut Output, meta: &Metadata, plan: Plan, pixels: &[u8]) -> bool {
     } else {
         pixels
     };
+    let channels = meta.channels();
+    if samples.len() != usize::from(width) * usize::from(height) * channels {
+        return false;
+    }
+    let image = JpegPixels {
+        samples,
+        width,
+        height,
+        channels,
+    };
     [80, 70, 55, 40]
         .into_iter()
-        .any(|quality| out.attempt(|out| Encoder::new(out, quality).encode(samples, w, h, color)))
+        .any(|quality| out.attempt(|out| Encoder::new(out, quality).encode_image(image)))
 }
 
 pub(crate) fn encode(
