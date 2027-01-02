@@ -1,8 +1,10 @@
 # Glance
 
-Prepare a still PNG, JPEG or WebP within pixel and byte limits. The [native Rust and WebAssembly APIs](docs/architecture.svg) share one Rust image pipeline, with no network requests or image cache.
+Glance is an **image processing library for AI agent harnesses**. It crops, resizes and compresses images locally to fit a vision model’s pixel and byte limits.
 
-A request specifies output limits and an optional crop. Crop coordinates are pixels from the top-left of the **full-size, upright original**.
+A coding agent can inspect a screenshot of the whole desktop, then request a close-up of a terminal error. Glance crops from the original image, not the scaled-down preview, so the agent can read small text without sending the full-resolution screenshot to the model.
+
+The [native Rust and WebAssembly APIs](docs/architecture.svg) support still PNG, JPEG and WebP images. Neither makes network requests or caches images. Crop coordinates are pixels from the top-left of the **full-size, upright original**.
 
 ## Native Rust
 
